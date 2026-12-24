@@ -4,10 +4,12 @@ import CryptoKit
 import HealthKit
 import Darwin
 
-/// Writes ring-derived samples to Apple Health and removes ones we previously
-/// saved that no longer exist (a dropped false-positive hike, a restaged night).
+/// Writes ring-derived sleep and overnight vitals to Apple Health and removes
+/// sleep stages we previously saved that a restaged night no longer contains.
 /// Off unless the user turns it on in Profile. All samples are tagged with a
 /// sync identifier so Health can replace them and we can find them to delete.
+/// Workouts, steps, energy and distance belong to the Watch and iPhone and are
+/// never written. See docs/SOURCE_RULE.md for how readers should merge sources.
 final class HealthExport: ObservableObject {
     static let shared = HealthExport()
     private static let enabledKey = "health.export.enabled"
@@ -15,6 +17,9 @@ final class HealthExport: ObservableObject {
     private static let pending = "|pending"
     private static let syncPrefix = "openoura."
     private static let sleepCaptureKey = "OpenOuraSleepCapture"
+    /// Marks every sample as ours: "ring", or "ring-estimated" for sleep stages
+    /// that were estimated on this iPhone.
+    static let originKey = "OuraSeamOrigin"
 
     /// RMSSD and SDNN are different measurements. SDKs before iOS 27 do not
     /// declare RMSSD, so resolve the public constant only on supporting systems.
@@ -39,16 +44,16 @@ final class HealthExport: ObservableObject {
         enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
     }
 
+    // appleSleepingWristTemperature is deliberately absent. HealthKit does not let
+    // apps share it and raises an Objective-C exception if asked, which Swift
+    // cannot catch.
     static var shareTypes: Set<HKSampleType> {
-        var types: Set<HKSampleType> = [HKObjectType.workoutType()]
+        var types: Set<HKSampleType> = []
         if let t = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { types.insert(t) }
         if let t = HKObjectType.quantityType(forIdentifier: .oxygenSaturation) { types.insert(t) }
         if let t = HKObjectType.quantityType(forIdentifier: .heartRate) { types.insert(t) }
         if let t = ringHRVType { types.insert(t) }
         if let t = HKObjectType.quantityType(forIdentifier: .restingHeartRate) { types.insert(t) }
-        if let t = HKObjectType.quantityType(forIdentifier: .stepCount) { types.insert(t) }
-        if let t = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) { types.insert(t) }
-        if let t = HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning) { types.insert(t) }
         return types
     }
 
@@ -164,7 +169,7 @@ final class HealthExport: ObservableObject {
             }
             group.notify(queue: .main) {
                 UserDefaults.standard.removeObject(forKey: Self.fingerprintKey)
-                self.status = errorText ?? "Removed Open Oura samples from Apple Health."
+                self.status = errorText ?? "Removed Oura Seam samples from Apple Health."
                 dlog("health", self.status)
             }
         }
@@ -202,7 +207,6 @@ final class HealthExport: ObservableObject {
         }
 
         let types = Self.reconciliationTypes(canShare: canShare)
-        let workouts = plannedWorkouts(summary.workouts)
         let collect = DispatchGroup()
         let collectionLock = NSLock()
         var ours: [HKObject] = []
@@ -224,26 +228,16 @@ final class HealthExport: ObservableObject {
         }
         let protected = Self.protectExistingStages(summary, existing: ours)
         let samples = Self.buildSamples(protected, types: types)
-        let wantedIDs = Set(samples.compactMap(Self.syncID) + workouts.map(\.syncID))
+        let wantedIDs = Set(samples.compactMap(Self.syncID))
         let stale = Self.staleSamples(ours, wantedIDs: wantedIDs, summary: summary)
         if wantedIDs.isEmpty, stale.isEmpty {
-            DispatchQueue.main.async { self.status = "Nothing to export. Check Apple Health permissions for Open Oura." }
+            DispatchQueue.main.async { self.status = "Nothing to export. Check Apple Health permissions for Oura Seam." }
             return
         }
-        let existingIDs = Set(ours.compactMap(Self.syncID))
         let freshSamples = Self.samplesToSave(samples, existing: ours)
-        let freshWorkouts = workouts.filter { !existingIDs.contains($0.syncID) }
 
         guard UserDefaults.standard.bool(forKey: Self.enabledKey) else { return }
         var writeError = saveSamples(freshSamples)
-        if writeError == nil {
-            for workout in freshWorkouts {
-                if let error = saveWorkout(workout) {
-                    writeError = error
-                    break
-                }
-            }
-        }
         if writeError == nil, !stale.isEmpty {
             guard DispatchQueue.main.sync(execute: { WorkCoordinator.shared.available && self.enabled }),
                   types.allSatisfy(canShare) else { return }
@@ -258,7 +252,7 @@ final class HealthExport: ObservableObject {
             let fp = Self.exportFingerprint(summary, types: types)
             UserDefaults.standard.set(fp, forKey: Self.fingerprintKey)
         }
-        let added = freshSamples.count + freshWorkouts.count
+        let added = freshSamples.count
         DispatchQueue.main.async {
             if let writeError {
                 self.status = writeError.localizedDescription
@@ -308,7 +302,6 @@ final class HealthExport: ObservableObject {
         let nights = Dictionary(grouping: summary.nights, by: \.start_ds)
         return existing.filter { sample in
             guard let id = syncID(sample), id.hasPrefix(syncPrefix), !wantedIDs.contains(id) else { return false }
-            if sample is HKWorkout { return id.hasPrefix(syncPrefix + "workout.") && summary.analysis_digest != nil }
             if id.hasPrefix(syncPrefix + "sleep.") {
                 let parts = id.split(separator: ".")
                 guard let stage = sample as? HKCategorySample, parts.count == 5, let start = Int64(parts[2]),
@@ -335,26 +328,23 @@ final class HealthExport: ObservableObject {
         for sample in samples {
             guard let id = syncID(sample) else { continue }
             if let old = pending[id] ?? saved[id] {
-                if let stage = sample as? HKCategorySample, let prior = old as? HKCategorySample,
-                   stage.categoryType.identifier == HKCategoryTypeIdentifier.sleepAnalysis.rawValue,
-                   prior.categoryType == stage.categoryType {
-                    // Reuse the identifier when a later analysis corrects the same interval.
-                    guard stage.value != prior.value || stage.startDate != prior.startDate || stage.endDate != prior.endDate else { continue }
-                    if stage.startDate >= prior.endDate || prior.startDate >= stage.endDate {
-                        guard let capture = prior.metadata?[sleepCaptureKey] as? String,
-                              capture == stage.metadata?[sleepCaptureKey] as? String else { continue }
-                    }
-                    var metadata = stage.metadata ?? [:]
-                    metadata[HKMetadataKeySyncVersion] = (prior.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1) + 1
-                    pending[id] = HKCategorySample(type: stage.categoryType, value: stage.value,
-                                                   start: stage.startDate, end: stage.endDate, metadata: metadata)
-                    continue
+                // Only sleep intervals are revised. Saved measurements stay as they are.
+                guard let stage = sample as? HKCategorySample, let prior = old as? HKCategorySample,
+                      stage.categoryType.identifier == HKCategoryTypeIdentifier.sleepAnalysis.rawValue,
+                      prior.categoryType == stage.categoryType else { continue }
+                // Reuse the identifier when a later analysis corrects the same interval.
+                guard stage.value != prior.value || stage.startDate != prior.startDate || stage.endDate != prior.endDate
+                        || origin(stage) != origin(prior) else { continue }
+                if stage.startDate >= prior.endDate || prior.startDate >= stage.endDate {
+                    guard let capture = prior.metadata?[sleepCaptureKey] as? String,
+                          capture == stage.metadata?[sleepCaptureKey] as? String else { continue }
                 }
-                guard let newValue = sample as? HKQuantitySample, let oldValue = old as? HKQuantitySample,
-                      newValue.quantityType == oldValue.quantityType,
-                      let version = sample.metadata?[HKMetadataKeySyncVersion] as? Int,
-                      version > (old.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1),
-                      newValue.quantity.compare(oldValue.quantity) == .orderedDescending else { continue }
+                var metadata = stage.metadata ?? [:]
+                metadata[HKMetadataKeySyncVersion] = (prior.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1) + 1
+                pending[id] = HKCategorySample(type: stage.categoryType, value: stage.value,
+                                               start: stage.startDate, end: stage.endDate,
+                                               device: stage.device, metadata: metadata)
+                continue
             }
             pending[id] = sample
         }
@@ -376,6 +366,7 @@ final class HealthExport: ObservableObject {
         var digest = SHA256()
         let bounds = "\(night.start_unix ?? 0):\(night.end_unix ?? 0):\(night.stages_t0_unix ?? 0):\(night.isRest)"
         digest.update(data: Data(bounds.utf8))
+        digest.update(data: Data((night.staging_source ?? "").utf8))
         digest.update(data: Data((night.hypnogram ?? []).map { UInt8(clamping: $0) }))
         for packet in night.spo2_packets ?? [] {
             digest.update(data: Data("|\(packet.ring_ds):\(packet.captured_unix):\(packet.percent)".utf8))
@@ -384,19 +375,11 @@ final class HealthExport: ObservableObject {
         return "n\(night.start_ds ?? 0):\(night.hypnogram?.count ?? 0):\(key):\(night.hrv_ms ?? 0):\(night.rhr ?? 0)"
     }
 
-    private static func dailyFingerprint(_ day: String, _ stat: DailyStat) -> String {
-        "d\(day):\(stat.steps ?? 0):\(stat.active_kcal ?? 0):\(stat.distance_m ?? 0)"
-    }
-
     static func fingerprint(_ s: Summary) -> String {
         // Force one reconciliation after upgrading from the mislabeled SDNN
         // writer, and another when the OS first supports the proper RMSSD type.
         var parts = ["hrv-rmssd-v1:\(ringHRVType?.identifier ?? "unavailable")"]
-        parts.append(contentsOf: s.workouts.filter { $0.isWorkout >= 0.5 }.map(\.id).sorted())
         parts.append(contentsOf: s.nights.map(nightFingerprint))
-        for day in s.activity_daily.keys.sorted() {
-            parts.append(dailyFingerprint(day, s.activity_daily[day]!))
-        }
         return parts.joined(separator: "|")
     }
 
@@ -420,6 +403,7 @@ final class HealthExport: ObservableObject {
         })
         let hadSleepAccess = entries.first?.contains(HKCategoryTypeIdentifier.sleepAnalysis.rawValue) == true
         var changes = Summary(nights: summary.nights.filter { !saved.contains(nightFingerprint($0)) })
+        changes.device = summary.device
         // A locked phone cannot compare earlier intervals. Reconcile them after unlock.
         if hadSleepAccess {
             for i in changes.nights.indices where staged.contains(changes.nights[i].start_ds ?? 0) {
@@ -427,13 +411,13 @@ final class HealthExport: ObservableObject {
                 changes.nights[i].stages_full = nil
             }
         }
-        changes.activity_daily = summary.activity_daily.filter { !saved.contains(dailyFingerprint($0.key, $0.value)) }
         return changes
     }
 
     static func buildSamples(_ s: Summary, types: Set<HKSampleType>) -> [HKObject] {
         var out: [HKObject] = []
-        for night in s.nights { out.append(contentsOf: sleepSamples(night, canShare: types.contains)) }
+        let device = ringDevice(firmware: s.device?.firmware)
+        for night in s.nights { out.append(contentsOf: sleepSamples(night, device: device, canShare: types.contains)) }
         if let type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation), types.contains(type) {
             for night in s.nights {
                 for packet in night.spo2_packets ?? [] {
@@ -442,71 +426,46 @@ final class HealthExport: ObservableObject {
                     let value = HKQuantity(unit: .percent(), doubleValue: packet.percent / 100)
                     // Clock corrections can change the date of the same packet.
                     let metadata = meta("spo2.\(packet.ring_ds).\(packet.captured_unix)")
-                    out.append(HKQuantitySample(type: type, quantity: value, start: date, end: date, metadata: metadata))
+                    out.append(HKQuantitySample(type: type, quantity: value, start: date, end: date,
+                                                device: device, metadata: metadata))
                 }
             }
         }
-        for night in s.nights { out.append(contentsOf: heartSamples(night, canShare: types.contains)) }
-        out.append(contentsOf: dailySamples(s.activity_daily, canShare: types.contains))
+        for night in s.nights { out.append(contentsOf: heartSamples(night, device: device, canShare: types.contains)) }
         return out
     }
 
-    private static func meta(_ id: String) -> [String: Any] {
+    static func ringDevice(firmware: String?) -> HKDevice {
+        HKDevice(name: "Oura Ring 4", manufacturer: "Oura", model: "Ring 4", hardwareVersion: nil,
+                 firmwareVersion: firmware,
+                 softwareVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                 localIdentifier: nil, udiDeviceIdentifier: nil)
+    }
+
+    private static func meta(_ id: String, origin: String = "ring") -> [String: Any] {
         [HKMetadataKeySyncIdentifier: Self.syncPrefix + id,
-         HKMetadataKeySyncVersion: 1]
+         HKMetadataKeySyncVersion: 1,
+         originKey: origin]
+    }
+
+    private static func origin(_ sample: HKObject) -> String? {
+        sample.metadata?[originKey] as? String
+    }
+
+    /// Main sleep, other sleep and naps. Rest is not recorded sleep.
+    static func recordedSleepPeriods(_ nights: [NightRow]) -> [DateInterval] {
+        nights.filter { !$0.isRest }.compactMap { night in
+            nightInterval(night).map { DateInterval(start: $0.0, end: $0.1) }
+        }
+    }
+
+    /// Heart rate is exported only for times that this accepts. Both ends count.
+    static func isDuringSleep(_ date: Date, periods: [DateInterval]) -> Bool {
+        periods.contains { $0.contains(date) }
     }
 
     private static func syncID(_ sample: HKObject) -> String? {
         sample.metadata?[HKMetadataKeySyncIdentifier] as? String
-    }
-
-    private struct PlannedWorkout {
-        let id: String
-        let type: HKWorkoutActivityType
-        let start: Date
-        let end: Date
-        var syncID: String { HealthExport.syncPrefix + "workout.\(id)" }
-    }
-
-    private func plannedWorkouts(_ workouts: [WorkoutSession]) -> [PlannedWorkout] {
-        guard canShare(HKObjectType.workoutType()) else { return [] }
-        var out: [PlannedWorkout] = []
-        for w in workouts where w.isWorkout >= 0.5 {
-            guard let (start, end) = Self.workoutDates(w) else { continue }
-            out.append(PlannedWorkout(id: w.id, type: Self.activityType(w.label), start: start, end: end))
-        }
-        return out
-    }
-
-    /// Historical workouts must go through `HKWorkoutBuilder`; the old
-    /// `HKWorkout(activityType:start:end:…)` initializers are deprecated.
-    private func saveWorkout(_ plan: PlannedWorkout) -> Error? {
-        let config = HKWorkoutConfiguration()
-        config.activityType = plan.type
-        let builder = HKWorkoutBuilder(healthStore: store, configuration: config, device: .local())
-        let group = DispatchGroup()
-        var result: Error?
-        func fail(_ error: Error?, fallback: String) {
-            result = error ?? NSError(domain: "open_oura", code: 2,
-                                      userInfo: [NSLocalizedDescriptionKey: fallback])
-            group.leave()
-        }
-        group.enter()
-        builder.beginCollection(withStart: plan.start) { success, error in
-            guard success else { fail(error, fallback: "Could not start workout collection."); return }
-            builder.addMetadata(Self.meta("workout.\(plan.id)")) { success, error in
-                guard success else { fail(error, fallback: "Could not tag workout."); return }
-                builder.endCollection(withEnd: plan.end) { success, error in
-                    guard success else { fail(error, fallback: "Could not end workout collection."); return }
-                    builder.finishWorkout { _, error in
-                        result = error
-                        group.leave()
-                    }
-                }
-            }
-        }
-        group.wait()
-        return result
     }
 
     private static func sleepCapture(_ night: NightRow) -> String? {
@@ -514,19 +473,24 @@ final class HealthExport: ObservableObject {
         return "\(raw).\(captured)"
     }
 
-    private static func sleepSamples(_ night: NightRow, canShare: (HKSampleType) -> Bool) -> [HKObject] {
+    private static func sleepSamples(_ night: NightRow, device: HKDevice,
+                                     canShare: (HKSampleType) -> Bool) -> [HKObject] {
         guard !night.isRest, let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
               canShare(type),
               let (start, end) = Self.nightInterval(night) else { return [] }
         var out: [HKObject] = []
         let key = "\(night.start_ds ?? 0)"
-        func sleepMetadata(_ id: String) -> [String: Any] {
-            var values = meta(id)
+        // In bed is the ring's own bedtime window. Stages count as the ring's only
+        // when the ring recorded them; any other source was computed on this iPhone.
+        let stageOrigin = night.staging_source == "ring" ? "ring" : "ring-estimated"
+        func sleepMetadata(_ id: String, origin: String = "ring") -> [String: Any] {
+            var values = meta(id, origin: origin)
             values[sleepCaptureKey] = sleepCapture(night)
             return values
         }
         out.append(HKCategorySample(type: type, value: HKCategoryValueSleepAnalysis.inBed.rawValue,
-                                    start: start, end: end, metadata: sleepMetadata("sleep.inbed.\(key)")))
+                                    start: start, end: end, device: device,
+                                    metadata: sleepMetadata("sleep.inbed.\(key)")))
         guard let stages = night.hypnogram, stages.count > 1 else { return out }
         let grid = night.stageGrid(duration: end.timeIntervalSince(start))
         let origin = start.addingTimeInterval(grid.offset)
@@ -547,8 +511,8 @@ final class HealthExport: ObservableObject {
             let a = max(start, origin.addingTimeInterval(Double(i) * epoch))
             let b = min(end, origin.addingTimeInterval(Double(j) * epoch))
             if a < b {
-                out.append(HKCategorySample(type: type, value: value.rawValue, start: a, end: b,
-                                            metadata: sleepMetadata("sleep.\(key).\(i).\(j)")))
+                out.append(HKCategorySample(type: type, value: value.rawValue, start: a, end: b, device: device,
+                                            metadata: sleepMetadata("sleep.\(key).\(i).\(j)", origin: stageOrigin)))
             }
             i = j
         }
@@ -556,7 +520,8 @@ final class HealthExport: ObservableObject {
     }
 
     /// Sample construction is separate from HealthKit authorization and writes.
-    static func heartSamples(_ night: NightRow, canShare: (HKSampleType) -> Bool) -> [HKObject] {
+    static func heartSamples(_ night: NightRow, device: HKDevice = ringDevice(firmware: nil),
+                             canShare: (HKSampleType) -> Bool) -> [HKObject] {
         var out: [HKObject] = []
         guard let (start, end) = Self.nightInterval(night) else { return out }
         let key = "\(night.start_ds ?? 0)"
@@ -564,27 +529,28 @@ final class HealthExport: ObservableObject {
            canShare(type), let hrv = night.hrv_ms, hrv.isFinite, hrv > 0 {
             let q = HKQuantity(unit: .secondUnit(with: .milli), doubleValue: hrv)
             out.append(HKQuantitySample(type: type, quantity: q, start: end, end: end,
-                                        metadata: meta("hrv.rmssd.\(key)")))
+                                        device: device, metadata: meta("hrv.rmssd.\(key)")))
         }
         if let type = HKObjectType.quantityType(forIdentifier: .restingHeartRate),
            canShare(type), let rhr = night.rhr, rhr > 0 {
             let q = HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: rhr)
             out.append(HKQuantitySample(type: type, quantity: q, start: end, end: end,
-                                        metadata: meta("rhr.\(key)")))
+                                        device: device, metadata: meta("rhr.\(key)")))
         }
         if let type = HKObjectType.quantityType(forIdentifier: .heartRate), canShare(type),
            let series = night.series?.hr, series.count > 1 {
             let unit = HKUnit.count().unitDivided(by: .minute())
             let span = end.timeIntervalSince(start)
             let step = max(1, series.count / max(1, Int(span / 300)))
+            let periods = recordedSleepPeriods([night])
             var i = 0
             while i < series.count {
                 let bpm = series[i]
-                if bpm > 20, bpm < 220 {
-                    let t = start.addingTimeInterval(span * Double(i) / Double(series.count - 1))
+                let t = start.addingTimeInterval(span * Double(i) / Double(series.count - 1))
+                if bpm > 20, bpm < 220, isDuringSleep(t, periods: periods) {
                     let q = HKQuantity(unit: unit, doubleValue: bpm)
                     out.append(HKQuantitySample(type: type, quantity: q, start: t, end: t,
-                                                metadata: meta("hr.\(key).\(i)")))
+                                                device: device, metadata: meta("hr.\(key).\(i)")))
                 }
                 i += step
             }
@@ -592,59 +558,8 @@ final class HealthExport: ObservableObject {
         return out
     }
 
-    private static func dailySamples(_ daily: [String: DailyStat], canShare: (HKSampleType) -> Bool) -> [HKObject] {
-        var out: [HKObject] = []
-        let cal = Calendar.current
-        let dayFmt = DateFormatter()
-        dayFmt.calendar = cal
-        dayFmt.locale = Locale(identifier: "en_US_POSIX")
-        dayFmt.dateFormat = "yyyy-MM-dd"
-        for (day, st) in daily {
-            guard let start = dayFmt.date(from: day),
-                  let end = cal.date(byAdding: .day, value: 1, to: start) else { continue }
-            if let type = HKObjectType.quantityType(forIdentifier: .stepCount), canShare(type),
-               let steps = st.steps, steps > 0 {
-                let q = HKQuantity(unit: .count(), doubleValue: steps)
-                out.append(HKQuantitySample(type: type, quantity: q, start: start, end: end,
-                                            metadata: dailyMetadata("steps.\(day)", total: steps)))
-            }
-            if let type = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned), canShare(type),
-               let kcal = st.active_kcal, kcal > 0 {
-                let q = HKQuantity(unit: .kilocalorie(), doubleValue: kcal)
-                out.append(HKQuantitySample(type: type, quantity: q, start: start, end: end,
-                                            metadata: dailyMetadata("kcal.\(day)", total: kcal)))
-            }
-            if let type = HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning), canShare(type),
-               let metres = st.distance_m, metres > 0 {
-                let q = HKQuantity(unit: .meter(), doubleValue: metres)
-                out.append(HKQuantitySample(type: type, quantity: q, start: start, end: end,
-                                            metadata: dailyMetadata("dist.\(day)", total: metres)))
-            }
-        }
-        return out
-    }
-
-    private static func dailyMetadata(_ id: String, total: Double) -> [String: Any] {
-        // A lower partial total must not replace a higher total while the phone is locked.
-        var metadata = meta(id)
-        metadata[HKMetadataKeySyncVersion] = max(1, Int((total * 1000).rounded()))
-        return metadata
-    }
-
     private func canShare(_ type: HKSampleType) -> Bool {
         store.authorizationStatus(for: type) == .sharingAuthorized
-    }
-
-    private static func workoutDates(_ w: WorkoutSession) -> (Date, Date)? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = .current
-        f.dateFormat = "yyyy-MM-dd HH:mm"
-        guard let start = f.date(from: w.start) else { return nil }
-        let day = String(w.start.prefix(10))
-        guard var end = f.date(from: "\(day) \(w.end)") else { return nil }
-        if end <= start { end = Calendar.current.date(byAdding: .day, value: 1, to: end) ?? end }
-        return (start, end)
     }
 
     private static func nightInterval(_ n: NightRow) -> (Date, Date)? {
@@ -660,30 +575,5 @@ final class HealthExport: ObservableObject {
         var end = f.date(from: "\(ymd) \(endHM)") ?? start
         if end <= start { end = Calendar.current.date(byAdding: .day, value: 1, to: end) ?? end }
         return (start, end)
-    }
-
-    private static func activityType(_ label: String) -> HKWorkoutActivityType {
-        let l = label.lowercased()
-        switch true {
-        case l.contains("hik"): return .hiking
-        case l.contains("walk"): return .walking
-        case l.contains("run"): return .running
-        case l.contains("cycl"), l.contains("bik"): return .cycling
-        case l.contains("swim"): return .swimming
-        case l.contains("row"): return .rowing
-        case l.contains("strength"): return .traditionalStrengthTraining
-        case l.contains("yoga"): return .yoga
-        case l.contains("pilates"): return .pilates
-        case l.contains("hiit"): return .highIntensityIntervalTraining
-        case l.contains("elliptical"): return .elliptical
-        case l.contains("ski"): return .crossCountrySkiing
-        case l.contains("snowboard"): return .snowboarding
-        case l.contains("climb"): return .climbing
-        case l.contains("golf"): return .golf
-        case l.contains("dance"): return .cardioDance
-        case l.contains("box"): return .boxing
-        case l.contains("martial"): return .martialArts
-        default: return .other
-        }
     }
 }

@@ -266,57 +266,134 @@ final class HealthExportTests: XCTestCase {
         XCTAssertEqual(HealthExport.fingerprint(Summary()), HealthExport.fingerprint(Summary()))
     }
 
-    func testBackgroundChangesExcludeSavedNightsAndDays() throws {
-        let steps = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .stepCount))
+    func testBackgroundChangesExcludeSavedNightsAndKeepTheDevice() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        let types: Set<HKSampleType> = [steps, sleep]
         let night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
-        var saved = Summary(nights: [night])
-        saved.activity_daily["2026-10-10"] = DailyStat(steps: 700)
-        let fingerprint = HealthExport.exportFingerprint(saved, types: types)
+        let saved = Summary(nights: [night])
+        let fingerprint = HealthExport.exportFingerprint(saved, types: [sleep])
         var next = saved
-        next.activity_daily["2026-10-11"] = DailyStat(steps: 300)
-        let delta = HealthExport.backgroundChanges(next, previous: fingerprint, types: types)
-        XCTAssertTrue(delta.nights.isEmpty)
-        XCTAssertEqual(Array(delta.activity_daily.keys), ["2026-10-11"])
-        XCTAssertEqual(HealthExport.buildSamples(delta, types: types).count, 1)
+        next.device = Device(firmware: "2.1.20")
+        next.nights.append(NightRow(ymd: "2026-10-11", start_ds: 900_000, start: "23:00", end: "07:00"))
+        let delta = HealthExport.backgroundChanges(next, previous: fingerprint, types: [sleep])
+        XCTAssertEqual(delta.nights.map(\.start_ds), [900_000])
+        XCTAssertEqual(HealthExport.buildSamples(delta, types: [sleep]).first?.device?.firmwareVersion, "2.1.20")
 
-        let repeated = HealthExport.backgroundChanges(saved, previous: fingerprint + "|pending", types: types)
-        XCTAssertTrue(HealthExport.buildSamples(repeated, types: types).isEmpty)
+        let repeated = HealthExport.backgroundChanges(saved, previous: fingerprint + "|pending", types: [sleep])
+        XCTAssertTrue(HealthExport.buildSamples(repeated, types: [sleep]).isEmpty)
     }
 
     func testNewPermissionExportsUnchangedDataOnlyForAllowedTypes() throws {
-        let steps = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .stepCount))
-        let energy = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .activeEnergyBurned))
-        var summary = Summary()
-        summary.activity_daily["2026-10-10"] = DailyStat(active_kcal: 125, steps: 700)
-        let previous = HealthExport.exportFingerprint(summary, types: [energy])
-        let changes = HealthExport.backgroundChanges(summary, previous: previous, types: [steps])
-        let samples = HealthExport.buildSamples(changes, types: [steps])
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        let rhr = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .restingHeartRate))
+        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
+        night.rhr = 50
+        let summary = Summary(nights: [night])
+        let previous = HealthExport.exportFingerprint(summary, types: [sleep])
+        let changes = HealthExport.backgroundChanges(summary, previous: previous, types: [rhr])
+        let samples = HealthExport.buildSamples(changes, types: [rhr])
         XCTAssertEqual(samples.count, 1)
-        XCTAssertEqual((samples.first as? HKQuantitySample)?.quantityType, steps)
+        XCTAssertEqual((samples.first as? HKQuantitySample)?.quantityType, rhr)
         XCTAssertTrue(HealthExport.buildSamples(summary, types: []).isEmpty)
         XCTAssertTrue(HealthExport.reconciliationTypes(canShare: { _ in false }).isEmpty)
     }
 
-    func testDailyStepIncreaseUpdatesOneRecordAndIgnoresRetries() throws {
-        let steps = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .stepCount))
-        func stepSample(_ value: Double) throws -> HKObject {
-            var summary = Summary()
-            summary.activity_daily["2026-10-10"] = DailyStat(steps: value)
-            return try XCTUnwrap(HealthExport.buildSamples(summary, types: [steps]).first)
+    func testRequestsOnlySleepAndOvernightVitals() throws {
+        var expected: Set<String> = [HKCategoryTypeIdentifier.sleepAnalysis.rawValue,
+                                     HKQuantityTypeIdentifier.oxygenSaturation.rawValue,
+                                     HKQuantityTypeIdentifier.heartRate.rawValue,
+                                     HKQuantityTypeIdentifier.restingHeartRate.rawValue]
+        if let rmssd = HealthExport.ringHRVType { expected.insert(rmssd.identifier) }
+        // An exact match keeps out workouts, steps, energy, distance and wrist
+        // temperature. HealthKit crashes an app that asks to share the last one.
+        XCTAssertEqual(Set(HealthExport.shareTypes.map(\.identifier)), expected)
+    }
+
+    func testActivityDataIsNeverExported() throws {
+        var summary = Summary()
+        summary.activity_daily["2026-10-10"] = DailyStat(active_kcal: 125, steps: 700, distance_m: 500)
+        summary.workouts = [WorkoutSession(start: "2026-10-10 10:00", end: "11:00", durationMin: 60,
+                                           label: "walking", isWorkout: 1)]
+        XCTAssertTrue(HealthExport.buildSamples(summary, types: HealthExport.shareTypes).isEmpty)
+        XCTAssertEqual(HealthExport.fingerprint(summary), HealthExport.fingerprint(Summary()))
+    }
+
+    func testHeartRateStaysInsideRecordedSleepPeriods() throws {
+        let heart = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .heartRate))
+        let start = 1_800_000_000.0
+        var night = NightRow(start_ds: 100, start_unix: Int64(start), end_unix: Int64(start) + 1800)
+        night.series = NightSeries(hr: [60, 58, 56, 54, 55, 57])
+        var nap = night
+        nap.sleep_kind = "nap"
+        nap.start_ds = 40_000
+        nap.start_unix = Int64(start) + 20_000
+        nap.end_unix = Int64(start) + 21_800
+        var rest = nap
+        rest.sleep_kind = "rest"
+        rest.start_ds = 90_000
+        rest.start_unix = Int64(start) + 40_000
+        rest.end_unix = Int64(start) + 41_800
+
+        let periods = HealthExport.recordedSleepPeriods([night, nap, rest])
+        XCTAssertEqual(periods.map { $0.start.timeIntervalSince1970 - start }, [0, 20_000])
+        func inside(_ offset: Double) -> Bool {
+            HealthExport.isDuringSleep(Date(timeIntervalSince1970: start + offset), periods: periods)
         }
-        let first = try stepSample(700)
-        let later = try stepSample(800)
-        let repeatLater = try stepSample(800)
-        for sample in [first, later, repeatLater] {
-            XCTAssertEqual(sample.metadata?[HKMetadataKeySyncIdentifier] as? String, "openoura.steps.2026-10-10")
+        XCTAssertEqual([-1, 0, 900, 1800, 1801, 10_000, 20_900, 40_900].map(inside),
+                       [false, true, true, true, false, false, true, false])
+        XCTAssertFalse(HealthExport.isDuringSleep(Date(timeIntervalSince1970: start), periods: []))
+
+        let samples = HealthExport.buildSamples(Summary(nights: [night, nap, rest]), types: [heart])
+        XCTAssertEqual(samples.count, 12)
+        XCTAssertTrue(samples.compactMap { $0 as? HKQuantitySample }.allSatisfy {
+            HealthExport.isDuringSleep($0.startDate, periods: periods)
+        })
+    }
+
+    func testEverySampleCarriesTheRingDeviceAndOrigin() throws {
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800)
+        night.hrv_ms = 72
+        night.rhr = 50
+        night.series = NightSeries(hr: [60, 58, 56])
+        night.spo2_packets = [OxygenPacket(ring_ds: 120, captured_unix: 1_800_000_500,
+                                           unix: 1_800_000_100, percent: 97)]
+        night.stages_full = Array(repeating: 2, count: 60)
+        night.staging_source = "ring"
+        var summary = Summary(nights: [night])
+        summary.device = Device(firmware: "2.1.20")
+        let samples = HealthExport.buildSamples(summary, types: HealthExport.shareTypes)
+            .compactMap { $0 as? HKSample }
+        XCTAssertEqual(Set(samples.map(\.sampleType)), HealthExport.shareTypes)
+        for sample in samples {
+            XCTAssertEqual(sample.device?.name, "Oura Ring 4")
+            XCTAssertEqual(sample.device?.manufacturer, "Oura")
+            XCTAssertEqual(sample.device?.model, "Ring 4")
+            XCTAssertEqual(sample.device?.firmwareVersion, "2.1.20")
+            XCTAssertEqual(sample.device?.softwareVersion,
+                           Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            XCTAssertEqual(sample.metadata?[HealthExport.originKey] as? String, "ring")
+            XCTAssertNotNil(sample.metadata?[HKMetadataKeySyncIdentifier])
+            XCTAssertNotNil(sample.metadata?[HKMetadataKeySyncVersion])
         }
-        let oldVersion = try XCTUnwrap(first.metadata?[HKMetadataKeySyncVersion] as? Int)
-        let newVersion = try XCTUnwrap(later.metadata?[HKMetadataKeySyncVersion] as? Int)
-        XCTAssertGreaterThan(newVersion, oldVersion)
-        XCTAssertEqual(HealthExport.samplesToSave([later, repeatLater], existing: [first]).map(\.uuid), [later.uuid])
-        XCTAssertTrue(HealthExport.samplesToSave([first, repeatLater], existing: [later]).isEmpty)
+    }
+
+    func testStagesEstimatedOnThePhoneAreMarkedAndReplacedByRingStages() throws {
+        let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800)
+        night.stages_full = Array(repeating: 2, count: 60)
+        night.staging_source = "xgb"
+        func origins(_ samples: [HKObject]) -> [String?] {
+            samples.map { $0.metadata?[HealthExport.originKey] as? String }
+        }
+        let estimated = HealthExport.buildSamples(Summary(nights: [night]), types: [sleep])
+        XCTAssertEqual(origins(estimated), ["ring", "ring-estimated"])
+        let before = HealthExport.fingerprint(Summary(nights: [night]))
+        night.staging_source = "ring"
+        XCTAssertNotEqual(HealthExport.fingerprint(Summary(nights: [night])), before)
+        let recorded = HealthExport.buildSamples(Summary(nights: [night]), types: [sleep])
+        let updates = HealthExport.samplesToSave(recorded, existing: estimated)
+        XCTAssertEqual(origins(updates), ["ring"])
+        XCTAssertEqual((updates.first as? HKSample)?.device?.name, "Oura Ring 4")
+        XCTAssertEqual(updates.first?.metadata?[HKMetadataKeySyncVersion] as? Int, 2)
     }
 
     func testCancelledJobCannotStartAQueuedHealthExport() async {
