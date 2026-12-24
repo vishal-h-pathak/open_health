@@ -211,7 +211,7 @@ struct ProfileSettingsView: View {
                 } header: {
                     Text("Ring sync")
                 } footer: {
-                    Text("Open Oura requests sync at 00:00, 06:00, 12:00 and 18:00 local time. iOS can delay or skip a sync. After the first unlock, Open Oura can use the pairing key while this iPhone is locked.")
+                    Text("Oura Seam requests sync at 00:00, 06:00, 12:00 and 18:00 local time. iOS can delay or skip a sync. After the first unlock, Oura Seam can use the pairing key while this iPhone is locked.")
                 }
 
                 Section {
@@ -223,7 +223,7 @@ struct ProfileSettingsView: View {
                         Text(health.status).font(.footnote).foregroundStyle(Obs.ink2)
                     }
                     if health.enabled {
-                        Button("Remove Open Oura samples from Health") {
+                        Button("Remove Oura Seam samples from Health") {
                             health.removeExportedSamples()
                         }
                         .foregroundStyle(Obs.bad)
@@ -231,7 +231,7 @@ struct ProfileSettingsView: View {
                 } header: {
                     Text("Apple Health")
                 } footer: {
-                    Text("Choose which data to share with Apple Health. Sleep includes estimated stages when the ring lacks a full record. Blood oxygen requires direct readings and separate write access. Other data includes workouts, heart rate, HRV, resting heart rate, steps, active calories and distance. Readiness stays in Open Oura.")
+                    Text("Choose which data to share with Apple Health. Sleep includes estimated stages when the ring lacks a full record. Blood oxygen requires direct readings and separate write access. Other data includes heart rate during sleep, HRV and resting heart rate. Workouts, steps, active calories and distance are never written. Readiness stays in Oura Seam.")
                 }
             }
             .scrollContentBackground(.hidden)
