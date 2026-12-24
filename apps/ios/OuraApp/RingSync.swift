@@ -79,12 +79,12 @@ final class RingDiag: ObservableObject, @unchecked Sendable {
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         let v = Bundle.main.infoDictionary
         let app = "\(v?["CFBundleShortVersionString"] ?? "?") (\(v?["CFBundleVersion"] ?? "?"))"
-        return "Open Oura \(app); iOS \(os); \(Date())\(droppedNote)\n\(body)"
+        return "Oura Seam \(app); iOS \(os); \(Date())\(droppedNote)\n\(body)"
     }
 
     func summary() -> String {
         lock.lock(); defer { lock.unlock() }
-        return "Open Oura diagnostics · session=\(DiagStore.shared.sessionID)\n"
+        return "Oura Seam diagnostics · session=\(DiagStore.shared.sessionID)\n"
             + lines.suffix(80).joined(separator: "\n")
     }
 
