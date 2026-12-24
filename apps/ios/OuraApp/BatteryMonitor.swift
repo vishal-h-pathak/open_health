@@ -22,6 +22,8 @@ final class BatteryMonitor: ObservableObject {
     private static let livePercentKey = "battery.live.percent"
     private static let liveDateKey = "battery.live.date"
     private static let armedKey = "battery.alert.armed"
+    private static let lowPercentKey = "battery.alert.low.percent"
+    private static let lowDateKey = "battery.alert.low.date"
     private static let enabledKey = "battery.alert.enabled"
 
     /// The last level read from the ring over the link.
@@ -44,53 +46,90 @@ final class BatteryMonitor: ObservableObject {
     func reset() {
         live = nil
         let defaults = UserDefaults.standard
-        for key in [Self.livePercentKey, Self.liveDateKey, Self.armedKey] {
+        for key in [Self.livePercentKey, Self.liveDateKey, Self.armedKey,
+                    Self.lowPercentKey, Self.lowDateKey] {
             defaults.removeObject(forKey: key)
         }
     }
 
-    func record(trigger: SyncTrigger, live reading: LiveBattery?, readAt: Date,
+    /// Keeps the app running long enough to write the row after a background task or
+    /// shortcut has ended. Call the result to release it.
+    static func backgroundAssertion() -> @MainActor () -> Void {
+        var id = UIBackgroundTaskIdentifier.invalid
+        let end: @MainActor () -> Void = {
+            guard id != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
+        }
+        id = UIApplication.shared.beginBackgroundTask(withName: "ring-battery-log") {
+            MainActor.assumeIsolated { end() }
+        }
+        return end
+    }
+
+    func record(trigger: SyncTrigger, live reading: LiveBattery?, readAt: Date, serial: String?,
                 dbPath: String, syncOK: Bool, eventsPulled: Int) async {
-        let recorded = await Task.detached(priority: .utility) {
-            recordedBattery(dbPath: dbPath).map {
-                BatterySample(date: Date(timeIntervalSince1970: $0.unixS), percent: Int($0.percent),
-                              volts: $0.voltageMv.map { Double($0) / 1000 })
-            }
-        }.value
+        let enteredAt = Date()
         let fresh = reading.map { BatterySample(date: readAt, percent: Int($0.percent)) }
         if let fresh {
             live = fresh
             UserDefaults.standard.set(fresh.percent, forKey: Self.livePercentKey)
             UserDefaults.standard.set(fresh.date, forKey: Self.liveDateKey)
         }
-        let now = Date()
-        // Only this sync's live read counts here; an earlier one could pose as current.
-        let status = BatteryStatus.make(recorded: recorded, live: fresh, now: now)
-        let newestRecorded = recorded.max { $0.date < $1.date }
-        let entry = BatteryLogEntry(
-            timestamp: now, trigger: trigger,
-            percent: status.latest?.percent, volts: newestRecorded?.volts,
-            charging: status.charging, ringRecorded: newestRecorded?.date,
-            syncOK: syncOK, eventsPulled: eventsPulled)
-        // The raw charging bytes are unvalidated; logging them lets a real ring settle their meaning.
-        let raw = reading.map { "live charging_progress=\($0.chargingProgress) charging_recommended=\($0.chargingRecommended)" }
-            ?? "no live read"
-        dlog("battery", "\(entry.csvLine) \(raw)")
-        do { try entry.append(to: Self.logURL) }
-        catch { dlog("battery", "could not append to battery_log.csv: \(error.localizedDescription)") }
+        func row(_ recorded: [BatterySample]) -> (entry: BatteryLogEntry, status: BatteryStatus) {
+            // Only this sync's live read counts here; an earlier one could pose as current.
+            BatteryLogEntry.make(
+                at: enteredAt, trigger: trigger, recorded: recorded, live: fresh,
+                raw: reading.map { (Int($0.chargingProgress), Int($0.chargingRecommended)) },
+                syncOK: syncOK, eventsPulled: eventsPulled)
+        }
+        // Write what is already known first: the history query is slow, and iOS may
+        // suspend the app before it returns.
+        let offset = try? row([]).entry.append(to: Self.logURL)
+        let recorded = await Task.detached(priority: .utility) { () -> [BatterySample] in
+            guard let serial else { return [] }
+            return recordedBattery(dbPath: dbPath, serial: serial).map {
+                BatterySample(date: Date(timeIntervalSince1970: $0.unixS), percent: Int($0.percent),
+                              volts: $0.voltageMv.map { Double($0) / 1000 })
+            }
+        }.value
+        let (entry, status) = row(recorded)
+        dlog("battery", entry.csvLine)
+        do {
+            if let offset { try entry.replaceLastLine(at: offset, in: Self.logURL) }
+            else { try entry.append(to: Self.logURL) }
+        } catch {
+            dlog("battery", "could not write battery_log.csv: \(error.localizedDescription)")
+        }
 
         let current = status.latest.flatMap {
-            now.timeIntervalSince($0.date) <= BatteryStatus.trendMaxAge ? $0.percent : nil
+            enteredAt.timeIntervalSince($0.date) <= BatteryStatus.trendMaxAge ? $0 : nil
         }
-        await alertIfLow(percent: current, charging: status.charging)
+        await alertIfLow(reading: current, charging: status.charging)
     }
 
-    private func alertIfLow(percent: Int?, charging: ChargingState) async {
-        let defaults = UserDefaults.standard
-        let armed = defaults.object(forKey: Self.armedKey) as? Bool ?? true
-        let result = LowBatteryAlert.evaluate(percent: percent, charging: charging, armed: armed)
-        defaults.set(result.armed, forKey: Self.armedKey)
-        guard result.fire, alertsEnabled, let percent else { return }
+    private var alertState: LowBatteryAlert.State {
+        get {
+            let defaults = UserDefaults.standard
+            var state = LowBatteryAlert.State(armed: defaults.object(forKey: Self.armedKey) as? Bool ?? true)
+            if let percent = defaults.object(forKey: Self.lowPercentKey) as? Int,
+               let date = defaults.object(forKey: Self.lowDateKey) as? Date {
+                state.low = BatterySample(date: date, percent: percent)
+            }
+            return state
+        }
+        set {
+            let defaults = UserDefaults.standard
+            defaults.set(newValue.armed, forKey: Self.armedKey)
+            defaults.set(newValue.low?.percent, forKey: Self.lowPercentKey)
+            defaults.set(newValue.low?.date, forKey: Self.lowDateKey)
+        }
+    }
+
+    private func alertIfLow(reading: BatterySample?, charging: ChargingState) async {
+        let result = LowBatteryAlert.evaluate(reading: reading, charging: charging, state: alertState)
+        alertState = result.state
+        guard result.fire, alertsEnabled, let percent = reading?.percent else { return }
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         switch status {
         case .authorized, .provisional, .ephemeral:
@@ -112,7 +151,7 @@ final class BatteryMonitor: ObservableObject {
         center.delegate = presenter
         let content = UNMutableNotificationContent()
         content.title = "Ring battery is low"
-        content.body = "Oura Seam read \(percent)%. Put your ring on its charger."
+        content.body = "Ring battery at \(percent)%"
         content.sound = .default
         do {
             try await center.add(UNNotificationRequest(identifier: "ring.battery.low", content: content, trigger: nil))

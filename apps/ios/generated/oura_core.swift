@@ -601,6 +601,11 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 public protocol RingSessionProtocol : AnyObject {
     
     /**
+     * True once the ring accepted our key during `sync`.
+     */
+    func authenticated()  -> Bool
+    
+    /**
      * Interrupts even an idle Rust receive; a finished Swift AsyncStream cannot do this.
      */
     func cancel(reason: String) 
@@ -646,6 +651,11 @@ public protocol RingSessionProtocol : AnyObject {
      * Swift pushes each inbound BLE notification frame here.
      */
     func pushFrame(data: Data) 
+    
+    /**
+     * The serial `sync` stores events under, once it has read it.
+     */
+    func ringSerial()  -> String?
     
     /**
      * Authenticate, set up the app stream, and drain history events into the DB at
@@ -720,6 +730,16 @@ public convenience init(writer: BleWriter) {
 
     
 
+    
+    /**
+     * True once the ring accepted our key during `sync`.
+     */
+open func authenticated() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_authenticated(self.uniffiClonePointer(),$0
+    )
+})
+}
     
     /**
      * Interrupts even an idle Rust receive; a finished Swift AsyncStream cannot do this.
@@ -811,6 +831,16 @@ open func pushFrame(data: Data) {try! rustCall() {
         FfiConverterData.lower(data),$0
     )
 }
+}
+    
+    /**
+     * The serial `sync` stores events under, once it has read it.
+     */
+open func ringSerial() -> String? {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_ring_serial(self.uniffiClonePointer(),$0
+    )
+})
 }
     
     /**
@@ -1831,13 +1861,15 @@ public func quickSummaryJson(dbPath: String) -> String {
 })
 }
 /**
- * The newest dated battery readings in the synced database, newest first. Much cheaper
- * than `summary_json`; empty when the database is missing or holds no dated reading.
+ * The newest dated battery readings of ring `serial` in the synced database, newest
+ * first. Much cheaper than `summary_json`; empty when the database is missing or holds
+ * no dated reading from that ring.
  */
-public func recordedBattery(dbPath: String) -> [RecordedBattery] {
+public func recordedBattery(dbPath: String, serial: String) -> [RecordedBattery] {
     return try!  FfiConverterSequenceTypeRecordedBattery.lift(try! rustCall() {
     uniffi_oura_core_fn_func_recorded_battery(
-        FfiConverterString.lower(dbPath),$0
+        FfiConverterString.lower(dbPath),
+        FfiConverterString.lower(serial),$0
     )
 })
 }
@@ -1921,7 +1953,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_func_quick_summary_json() != 3685) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_func_recorded_battery() != 7155) {
+    if (uniffi_oura_core_checksum_func_recorded_battery() != 41351) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_func_research_export() != 56017) {
@@ -1931,6 +1963,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_func_summary_json() != 40477) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_authenticated() != 21467) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_cancel() != 11635) {
@@ -1946,6 +1981,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_push_frame() != 19557) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_ring_serial() != 50902) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_sync() != 10321) {

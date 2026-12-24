@@ -373,7 +373,8 @@ final class RingSync: ObservableObject {
     private var progressLogAt = 0.0
     private var progressStage = ""
     // Battery bookkeeping for the current run, filled by `transfer`.
-    private var reachedRing = false
+    private var authenticatedRing = false
+    private var sessionSerial: String?
     private var liveBattery: LiveBattery?
     private var liveBatteryAt = Date()
     private var runEvents = 0
@@ -700,17 +701,22 @@ final class RingSync: ObservableObject {
             WorkCoordinator.shared.invalidateAnalysis()
             await WorkGate.shared.acquire()
         }
-        reachedRing = false
+        authenticatedRing = false
+        sessionSerial = nil
         liveBattery = nil
         runEvents = 0
         attemptEvents = 0
+        let releaseAssertion = BatteryMonitor.backgroundAssertion()
+        defer { releaseAssertion() }
         let report = await transfer(key: key, source: source)
-        if reachedRing {
+        // No row for a ring that never accepted our key: it may not be ours.
+        if authenticatedRing {
             // A successful report replaces the last attempt's progress count.
             let pulled = runEvents + (report.map { Int($0.eventsSynced) } ?? attemptEvents)
             await BatteryMonitor.shared.record(
                 trigger: trigger ?? (background ? .background : .foreground),
-                live: liveBattery, readAt: liveBatteryAt, dbPath: DB.url.path,
+                live: liveBattery, readAt: liveBatteryAt, serial: sessionSerial ?? knownSerial,
+                dbPath: DB.url.path,
                 syncOK: report != nil, eventsPulled: pulled)
         }
         await WorkGate.shared.release()
@@ -799,8 +805,6 @@ final class RingSync: ObservableObject {
                 attempt += 1
                 continue
             }
-            reachedRing = true
-            liveBatteryAt = Date()
             guard !paused, !Task.isCancelled else { return nil }
             connectedDuringRun = true
             dlog("sync", "BLE link ready; creating RingSession + inbound-frame pump")
@@ -809,7 +813,10 @@ final class RingSync: ObservableObject {
             session = s
             runEvents += attemptEvents
             attemptEvents = 0
+            liveBatteryAt = Date()
             defer {
+                if s.authenticated() { authenticatedRing = true }
+                if let serial = s.ringSerial(), serial != "unknown" { sessionSerial = serial }
                 if let reading = s.liveBattery() { liveBattery = reading }
             }
             UserDefaults.standard.set(true, forKey: Self.syncIncompleteKey)
@@ -826,8 +833,8 @@ final class RingSync: ObservableObject {
                 let expectedAttempt = attemptID
                 let progress = SyncProgressBridge { [weak self] stage, bytesLeft, events in
                     guard self?.attemptID == expectedAttempt, self?.busy == true, self?.paused == false else { return }
-                    // The live read happens between authentication and setup.
-                    if stage == "setup" { self?.liveBatteryAt = Date() }
+                    // The live read finishes just before the clock is set.
+                    if stage == "time" { self?.liveBatteryAt = Date() }
                     if events > 0 { self?.attemptEvents = max(self?.attemptEvents ?? 0, Int(events)) }
                     if stage == "setup", source == .manual {
                         self?.saveManualKey(key)
