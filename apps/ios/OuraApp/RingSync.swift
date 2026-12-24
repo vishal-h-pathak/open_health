@@ -345,6 +345,9 @@ final class RingSync: ObservableObject {
     @Published private(set) var exportStatus: String?
     @Published var connectionIssue: String?
     @Published var lastReport: SyncReport?
+    /// Set when the last pairing attempt left open that the ring already holds the
+    /// key in `ring.key`, so it can be saved for sync without pairing.
+    @Published private(set) var offerKeyFileSync = false
     @Published private(set) var lastSuccessfulSyncAt: Date?
     /// Serial of the ring this phone last talked to.
     @Published private(set) var knownSerial: String? = UserDefaults.standard.string(forKey: "ring.serial")
@@ -535,11 +538,20 @@ final class RingSync: ObservableObject {
     /// costs another factory reset.
     ///
     /// `existingKeyHex` re-installs a key you already hold instead of minting one.
-    /// A ring that still holds a key rejects this; reset it first.
-    func pair(existingKeyHex: String? = nil) async -> String? {
+    /// A ring that still holds a key rejects this; reset it first. `keyFile` is the
+    /// file that key came from, deleted once the Keychain holds the key.
+    func pair(existingKeyHex: String? = nil, keyFile: URL? = nil) async -> String? {
         guard !busy else { return nil }
+        // The Rust core mints a key when given none or a blank one. Never do that
+        // while a key file is waiting to be installed.
+        if (existingKeyHex ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           RingKeyFile.state(at: RingKeyFile.url) != .absent {
+            status = "ring.key is in this app’s Documents folder, so no new key was created."
+            return nil
+        }
         guard WorkCoordinator.shared.available else { status = "paused — open the app to pair"; return nil }
         connectionIssue = nil
+        offerKeyFileSync = false
         busy = true
         paused = false
         await WorkGate.shared.acquire()
@@ -581,28 +593,78 @@ final class RingSync: ObservableObject {
             s.cancel(reason: "transport closed")
         }
 
-        status = "installing a new key…"
+        status = keyFile == nil ? "installing a new key…" : "installing the key from ring.key…"
         do {
             let report = try await s.pair(existingKeyHex: existingKeyHex)
             // Persist BEFORE anything else can fail: the ring now holds this key and
             // will not hand it back.
-            let saved = Keychain.saveKey(report.keyHex)
+            let adoption = keyFile.map {
+                RingKeyFile.adopt(report.keyHex, from: $0, save: Keychain.saveKey, load: Keychain.loadKey)
+            }
+            let saved = adoption.map { $0 != .notSaved } ?? (Keychain.saveKey(report.keyHex) == errSecSuccess)
             BatteryMonitor.shared.reset()
             rememberSerial(report.serial)
             rememberPeripheral(t.connectedPeripheralID)
-            guard saved == errSecSuccess else {
+            guard saved else {
+                if keyFile != nil {
+                    offerKeyFileSync = true
+                    status = "Paired, but this iPhone could not save the key. ring.key was kept. Unlock this iPhone, then tap Use key file for sync."
+                    return nil
+                }
                 status = "Paired, but this iPhone could not save the key. Copy the key now."
                 return report.keyHex
             }
             BackgroundRingSync.shared.prepare()
             dlog("pair", "paired \(report.serial) minted=\(report.minted)")
-            status = "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
+            switch adoption {
+            case .adopted:
+                status = "Paired with \(report.serial). Key saved to this iPhone. ring.key was deleted."
+            case .savedButNotDeleted:
+                status = "Paired with \(report.serial). Key saved to this iPhone, but ring.key could not be deleted."
+            default:
+                status = "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
+            }
             return report.keyHex
         } catch {
+            if keyFile != nil {
+                offerKeyFileSync = RingKeyFile.ringMayHoldKey(afterPairingError: "\(error)")
+            }
             dlog("pair", "FAILED: \(error)")
             status = "pairing failed: \(error)"
             return nil
         }
+    }
+
+    /// Install the key from `ring.key` on a factory-reset ring.
+    func pairWithKeyFile(at url: URL = RingKeyFile.url) async -> String? {
+        guard let key = RingKeyFile.read(at: url) else {
+            status = "ring.key is not a valid key"
+            return nil
+        }
+        return await pair(existingKeyHex: key, keyFile: url)
+    }
+
+    /// For a ring that already holds the key in `ring.key`: save it for sync without
+    /// sending a pair command. Returns the key once it is in the Keychain.
+    func useKeyFileForSync(at url: URL = RingKeyFile.url) -> String? {
+        guard !busy else { return nil }
+        connectionIssue = nil
+        guard let key = RingKeyFile.read(at: url) else {
+            status = "ring.key is not a valid key"
+            return nil
+        }
+        let adoption = RingKeyFile.adopt(key, from: url, save: Keychain.saveKey, load: Keychain.loadKey)
+        guard adoption != .notSaved else {
+            status = "This iPhone could not save the key. ring.key was kept."
+            return nil
+        }
+        offerKeyFileSync = false
+        BackgroundRingSync.shared.prepare()
+        status = adoption == .adopted
+            ? "Key saved to this iPhone. ring.key was deleted. Tap Connect & sync."
+            : "Key saved to this iPhone, but ring.key could not be deleted. Tap Connect & sync."
+        dlog("pair", "saved the key file's key for sync")
+        return key
     }
 
     @discardableResult

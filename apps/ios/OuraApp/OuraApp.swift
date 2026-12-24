@@ -216,6 +216,8 @@ struct SyncView: View {
     @State private var showKey = false
     @State private var clockReport: String?
     @State private var confirmReset = false
+    @State private var confirmNewKey = false
+    @State private var keyFile = RingKeyFile.state(at: RingKeyFile.url)
     @State private var showRestorePicker = false
     @State private var restoreNote: String?
     @FocusState private var keyFocused: Bool
@@ -262,6 +264,7 @@ struct SyncView: View {
                     header
                     if ring.connectionIssue != nil { syncStatus }
                     else { preparation }
+                    keyFileCard
                     if !ring.busy { pairingKey }
                     connection
                     support
@@ -295,6 +298,18 @@ struct SyncView: View {
             } message: {
                 Text("This removes the synced data on this iPhone. Your next sync will download the history still available on your ring.")
             }
+            .alert("Create a new pairing key?", isPresented: $confirmNewKey) {
+                Button("Cancel", role: .cancel) {}
+                Button("Create new key") {
+                    Task {
+                        if let minted = await ring.pair() { key = minted }
+                        refreshKeyFile()
+                    }
+                }
+            } message: {
+                Text("A new key will be created on this iPhone. You must back it up: it cannot be read back from the ring."
+                     + (Keychain.loadKey() == nil ? "" : " It replaces the key saved on this iPhone."))
+            }
         }
         .tint(Obs.ink)
         // Sync belongs to RingSync and continues when this panel is dismissed.
@@ -308,6 +323,74 @@ struct SyncView: View {
             if restoreNote?.hasPrefix("Restored") == true { onReset() }
         }
         .presentationDragIndicator(.visible)
+        // The Mac can copy ring.key in while this panel is already open.
+        .task {
+            while !Task.isCancelled {
+                refreshKeyFile()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func refreshKeyFile() {
+        keyFile = RingKeyFile.state(at: RingKeyFile.url)
+    }
+
+    @ViewBuilder
+    private var keyFileCard: some View {
+        if keyFile != .absent {
+            VStack(alignment: .leading, spacing: 10) {
+                if keyFile == .invalid {
+                    Label("ring.key is not a valid key", systemImage: "exclamationmark.triangle")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Obs.alert)
+                    Text("It must hold exactly 32 characters: numbers 0–9 and letters A–F. Replace or remove the file.")
+                        .font(.footnote).foregroundStyle(Obs.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Label("Key file found (ring.key)", systemImage: "key")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Obs.ink)
+                    Text("Pairing installs this key on your factory-reset ring. The file is deleted once the key is saved on this iPhone.")
+                        .font(.footnote).foregroundStyle(Obs.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        keyFocused = false
+                        Task {
+                            if let installed = await ring.pairWithKeyFile() { key = installed }
+                            refreshKeyFile()
+                        }
+                    } label: {
+                        Text("Pair with key file")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .foregroundStyle(Obs.paper)
+                            .background(Obs.ink, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ring.busy)
+                    if ring.offerKeyFileSync {
+                        Text("Your ring may already hold a key. If it is the one in this file, save it for sync without pairing.")
+                            .font(.footnote).foregroundStyle(Obs.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            keyFocused = false
+                            if let saved = ring.useKeyFileForSync() { key = saved }
+                            refreshKeyFile()
+                        } label: {
+                            Text("Use key file for sync")
+                                .font(.body.weight(.medium))
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                                .foregroundStyle(Obs.ink)
+                                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Obs.rule))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(ring.busy)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(Obs.rule.opacity(0.3), in: RoundedRectangle(cornerRadius: 16))
+        }
     }
 
     private var header: some View {
@@ -373,7 +456,8 @@ struct SyncView: View {
                     .foregroundStyle(Obs.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            pairReset
+            // With a key file present, keyFileCard is the only way to pair.
+            if keyFile == .absent { pairReset }
         }
     }
 
@@ -382,7 +466,10 @@ struct SyncView: View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 keyFocused = false
-                Task { if let minted = await ring.pair() { key = minted } }
+                refreshKeyFile()
+                if case .confirmNewKey = RingKeyFile.pairAction(file: keyFile, hasSavedKey: Keychain.loadKey() != nil) {
+                    confirmNewKey = true
+                }
             } label: {
                 (Text("No key? ").foregroundStyle(Obs.ink2)
                  + Text("Pair a factory-reset ring").foregroundStyle(Obs.ink).underline())
