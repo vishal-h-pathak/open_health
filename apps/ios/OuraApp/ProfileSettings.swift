@@ -222,12 +222,11 @@ struct ProfileSettingsView: View {
                     if !health.status.isEmpty {
                         Text(health.status).font(.footnote).foregroundStyle(Obs.ink2)
                     }
-                    if health.enabled {
-                        Button("Remove Oura Seam samples from Health") {
-                            health.removeExportedSamples()
-                        }
-                        .foregroundStyle(Obs.bad)
+                    // Shown while off too, so a failed removal can be retried.
+                    Button("Remove Oura Seam samples from Health") {
+                        health.removeExportedSamples()
                     }
+                    .foregroundStyle(Obs.bad)
                 } header: {
                     Text("Apple Health")
                 } footer: {
