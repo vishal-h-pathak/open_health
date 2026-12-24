@@ -263,6 +263,7 @@ struct Device: Codable {
     var battery_recorded: String?
     var battery_recorded_hm: String?
     var battery_fresh_hours: Double?
+    var battery_history: [[Double]]?
     var days_of_data: Double?; var elapsed_days: Double?
     var observed_days: Int?; var observed_coverage_days: Double?
     var nights: Int?

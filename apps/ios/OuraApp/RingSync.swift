@@ -372,6 +372,12 @@ final class RingSync: ObservableObject {
     private var attemptID = ""
     private var progressLogAt = 0.0
     private var progressStage = ""
+    // Battery bookkeeping for the current run, filled by `transfer`.
+    private var reachedRing = false
+    private var liveBattery: LiveBattery?
+    private var liveBatteryAt = Date()
+    private var runEvents = 0
+    private var attemptEvents = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     func pause() {
@@ -447,6 +453,7 @@ final class RingSync: ObservableObject {
             UserDefaults.standard.removeObject(forKey: Self.lastSuccessfulSyncKey)
             clearIncompleteSync()
             SummaryCache.clear()
+            BatteryMonitor.shared.reset()
             #if TORCH
             ModelCacheStore.clearAll()
             #endif
@@ -643,6 +650,7 @@ final class RingSync: ObservableObject {
             // Persist BEFORE anything else can fail: the ring now holds this key and
             // will not hand it back.
             let saved = Keychain.saveKey(report.keyHex)
+            BatteryMonitor.shared.reset()
             rememberSerial(report.serial)
             rememberPeripheral(t.connectedPeripheralID)
             guard saved == errSecSuccess else {
@@ -661,7 +669,7 @@ final class RingSync: ObservableObject {
     }
 
     @discardableResult
-    func run(keyHex: String, source: Source) async -> SyncReport? {
+    func run(keyHex: String, source: Source, trigger: SyncTrigger? = nil) async -> SyncReport? {
         guard !busy else { return nil }
         let background = source == .background
         if background && !hasSavedPeripheral { return nil }
@@ -692,7 +700,19 @@ final class RingSync: ObservableObject {
             WorkCoordinator.shared.invalidateAnalysis()
             await WorkGate.shared.acquire()
         }
+        reachedRing = false
+        liveBattery = nil
+        runEvents = 0
+        attemptEvents = 0
         let report = await transfer(key: key, source: source)
+        if reachedRing {
+            // A successful report replaces the last attempt's progress count.
+            let pulled = runEvents + (report.map { Int($0.eventsSynced) } ?? attemptEvents)
+            await BatteryMonitor.shared.record(
+                trigger: trigger ?? (background ? .background : .foreground),
+                live: liveBattery, readAt: liveBatteryAt, dbPath: DB.url.path,
+                syncOK: report != nil, eventsPulled: pulled)
+        }
         await WorkGate.shared.release()
         if !background { WorkCoordinator.shared.endCleanup() }
         return report
@@ -779,12 +799,19 @@ final class RingSync: ObservableObject {
                 attempt += 1
                 continue
             }
+            reachedRing = true
+            liveBatteryAt = Date()
             guard !paused, !Task.isCancelled else { return nil }
             connectedDuringRun = true
             dlog("sync", "BLE link ready; creating RingSession + inbound-frame pump")
 
             let s = RingSession(writer: RingWriter(t))
             session = s
+            runEvents += attemptEvents
+            attemptEvents = 0
+            defer {
+                if let reading = s.liveBattery() { liveBattery = reading }
+            }
             UserDefaults.standard.set(true, forKey: Self.syncIncompleteKey)
             pump?.cancel()
             let frames = t.notifications
@@ -799,6 +826,9 @@ final class RingSync: ObservableObject {
                 let expectedAttempt = attemptID
                 let progress = SyncProgressBridge { [weak self] stage, bytesLeft, events in
                     guard self?.attemptID == expectedAttempt, self?.busy == true, self?.paused == false else { return }
+                    // The live read happens between authentication and setup.
+                    if stage == "setup" { self?.liveBatteryAt = Date() }
+                    if events > 0 { self?.attemptEvents = max(self?.attemptEvents ?? 0, Int(events)) }
                     if stage == "setup", source == .manual {
                         self?.saveManualKey(key)
                     }
