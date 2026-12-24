@@ -306,6 +306,11 @@ void uniffi_oura_core_fn_method_ringsession_cancel(void*_Nonnull ptr, RustBuffer
 uint64_t uniffi_oura_core_fn_method_ringsession_factory_reset(void*_Nonnull ptr, RustBuffer key_hex, RustBuffer confirm_serial
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_LIVE_BATTERY
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_LIVE_BATTERY
+RustBuffer uniffi_oura_core_fn_method_ringsession_live_battery(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PAIR
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PAIR
 uint64_t uniffi_oura_core_fn_method_ringsession_pair(void*_Nonnull ptr, RustBuffer existing_key_hex
@@ -370,6 +375,11 @@ RustBuffer uniffi_oura_core_fn_func_hourly_hr_json(RustBuffer db_path, int64_t t
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_QUICK_SUMMARY_JSON
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_QUICK_SUMMARY_JSON
 RustBuffer uniffi_oura_core_fn_func_quick_summary_json(RustBuffer db_path, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_RECORDED_BATTERY
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_RECORDED_BATTERY
+RustBuffer uniffi_oura_core_fn_func_recorded_battery(RustBuffer db_path, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_RESEARCH_EXPORT
@@ -715,6 +725,12 @@ uint16_t uniffi_oura_core_checksum_func_quick_summary_json(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RECORDED_BATTERY
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RECORDED_BATTERY
+uint16_t uniffi_oura_core_checksum_func_recorded_battery(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RESEARCH_EXPORT
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_RESEARCH_EXPORT
 uint16_t uniffi_oura_core_checksum_func_research_export(void
@@ -742,6 +758,12 @@ uint16_t uniffi_oura_core_checksum_method_ringsession_cancel(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_FACTORY_RESET
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_FACTORY_RESET
 uint16_t uniffi_oura_core_checksum_method_ringsession_factory_reset(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_LIVE_BATTERY
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_LIVE_BATTERY
+uint16_t uniffi_oura_core_checksum_method_ringsession_live_battery(void
     
 );
 #endif

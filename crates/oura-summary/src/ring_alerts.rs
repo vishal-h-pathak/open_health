@@ -24,6 +24,34 @@ pub(super) fn battery_report(name: &str, data: &str) -> Option<(i64, Option<i64>
     (0..=100).contains(&percent).then_some((percent, voltage))
 }
 
+/// One battery level the ring recorded and whose wall-clock time is known.
+#[derive(Debug, PartialEq)]
+pub struct BatteryReading {
+    pub unix_s: f64,
+    pub percent: i64,
+    pub voltage_mv: Option<i64>,
+}
+
+/// The newest `limit` dated battery readings, newest first. `rows` are
+/// `(event name, ring timestamp, decoded JSON, captured unix)`; undated readings are dropped.
+pub fn recent_battery_readings(
+    clock: &RingClock,
+    rows: &[(String, i64, String, i64)],
+    limit: usize,
+) -> Vec<BatteryReading> {
+    let mut out: Vec<BatteryReading> = rows
+        .iter()
+        .filter_map(|(name, ds, data, captured)| {
+            let (percent, voltage_mv) = battery_report(name, data)?;
+            let time = clock.resolve(*ds, *captured);
+            time.source.is_dated().then_some(BatteryReading { unix_s: time.unix, percent, voltage_mv })
+        })
+        .collect();
+    out.sort_by(|a, b| b.unix_s.total_cmp(&a.unix_s));
+    out.truncate(limit);
+    out
+}
+
 pub(super) fn alerts(clock: &RingClock, readings: &BTreeMap<i64, i64>, now: i64) -> Vec<Value> {
     let cutoff = now - BATTERY_HISTORY_DAYS * 86_400;
     let mut alerts = BTreeMap::new();

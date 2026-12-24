@@ -179,6 +179,49 @@ fn raw_events(db_path: &str, name_filter: &str, limit: u32) -> Result<serde_json
     Ok(json!({ "counts": counts, "events": events }))
 }
 
+/// A battery level from the ring's own history (`debug_data.battery_level_changed`).
+#[derive(uniffi::Record)]
+pub struct RecordedBattery {
+    pub unix_s: f64,
+    pub percent: u8,
+    pub voltage_mv: Option<u32>,
+}
+
+/// The newest dated battery readings in the synced database, newest first. Much cheaper
+/// than `summary_json`; empty when the database is missing or holds no dated reading.
+#[uniffi::export]
+pub fn recorded_battery(db_path: String) -> Vec<RecordedBattery> {
+    read_recorded_battery(&db_path).unwrap_or_default()
+}
+
+fn read_recorded_battery(db_path: &str) -> Result<Vec<RecordedBattery>, String> {
+    let conn = rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let clock = oura_summary::ring_time::RingClock::from_events(&clock_rows(&conn)?);
+    // Newest insertions first; a few hundred readings cover well over a week.
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, ring_timestamp, decoded_json, captured_unix FROM events \
+             WHERE name IN ('debug_data', 'debug_event') \
+               AND (decoded_json LIKE '%battery_level_changed%' OR decoded_json LIKE '%batt:%') \
+             ORDER BY captured_unix DESC, id DESC LIMIT 500",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<(String, i64, String, i64)>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(oura_summary::recent_battery_readings(&clock, &rows, 8)
+        .into_iter()
+        .map(|r| RecordedBattery {
+            unix_s: r.unix_s,
+            percent: r.percent as u8,
+            voltage_mv: r.voltage_mv.and_then(|mv| u32::try_from(mv).ok()),
+        })
+        .collect())
+}
+
 /// `Store::decoded_events` order and shape, with JSON only for the time anchors
 /// (`0x42` time_sync, `0x85` RTC beacon) — the only bodies `RingClock` parses —
 /// plus raw `0x41` (`ring_start`, 14 bytes) rows whose `decoded_json` is NULL.
@@ -295,6 +338,15 @@ pub struct SyncReport {
     pub next_cursor: u32,
 }
 
+/// The ring's answer to a live battery request. Only `percent` is validated; the meaning
+/// of the two charging bytes is not, so they are reported raw.
+#[derive(uniffi::Record, Clone, Copy)]
+pub struct LiveBattery {
+    pub percent: u8,
+    pub charging_progress: u8,
+    pub charging_recommended: u8,
+}
+
 /// What a successful [`RingSession::pair`] installed.
 ///
 /// `key_hex` is the ONLY copy of the ring's auth key: the ring stores it but never
@@ -409,6 +461,7 @@ pub struct RingSession {
     stop: watch::Sender<Option<String>>,
     tx: broadcast::Sender<Vec<u8>>,
     writer: Arc<dyn BleWriter>,
+    live_battery: Mutex<Option<LiveBattery>>,
 }
 
 /// Bridges oura-link's `Transport` onto the Swift writer + the inbound frame channel.
@@ -519,7 +572,14 @@ impl RingSession {
             stop,
             tx,
             writer: Arc::from(writer),
+            live_battery: Mutex::new(None),
         })
+    }
+
+    /// The battery level read during `sync`, kept even when the sync later fails.
+    /// `None` when authentication never succeeded or the ring did not answer.
+    pub fn live_battery(&self) -> Option<LiveBattery> {
+        *self.live_battery.lock().unwrap()
     }
 
     /// Interrupts even an idle Rust receive; a finished Swift AsyncStream cannot do this.
@@ -719,6 +779,14 @@ impl RingSession {
             .authenticate(&key)
             .await
             .map_err(|e| fail(e.to_string()))?;
+        // Best effort: a ring that does not answer must not stop the sync.
+        if let Ok(b) = client.battery().await {
+            *self.live_battery.lock().unwrap() = Some(LiveBattery {
+                percent: b.percent,
+                charging_progress: b.charging_progress,
+                charging_recommended: b.charging_recommended,
+            });
+        }
         progress.on_progress("setup".into(), 0, 0);
         client
             .setup_app_stream()
@@ -1103,6 +1171,37 @@ mod raw_event_tests {
         let out = events_json(db.to_str().unwrap().into(), "temp_event".into(), 10);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["events"].as_array().unwrap().len(), 2, "{out}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn recorded_battery_is_dated_and_newest_first() {
+        let dir = std::env::temp_dir().join(format!("oura-core-battery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("oura.db");
+        let _ = std::fs::remove_file(&db);
+        assert!(recorded_battery(db.to_str().unwrap().into()).is_empty());
+        drop(oura_store::storage::Store::open(db.to_str().unwrap()).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let level = |pct: u8| {
+            format!(r#"{{"kind":"battery_level_changed","battery_pct":{pct},"voltage_mv":3900}}"#)
+        };
+        for (tag, ds, name, json) in [
+            (0x42, 20_000, "time_sync_ind", r#"{"unix_time":1782939604}"#.to_string()),
+            (0x61, 20_000, "debug_data", level(80)),
+            (0x61, 56_000, "debug_data", level(77)),
+        ] {
+            conn.execute(
+                "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+                 VALUES ('S1', ?1, ?2, ?3, X'00', ?4, 1783000000)",
+                rusqlite::params![tag, name, ds, json],
+            )
+            .unwrap();
+        }
+        let got = recorded_battery(db.to_str().unwrap().into());
+        assert_eq!(got.iter().map(|r| r.percent).collect::<Vec<_>>(), vec![77, 80]);
+        assert_eq!(got[0].voltage_mv, Some(3900));
+        assert_eq!(got[0].unix_s - got[1].unix_s, 3600.0);
         let _ = std::fs::remove_file(&db);
     }
 
