@@ -27,6 +27,8 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>MinimumOSVersion</key>
 	<string>17.0</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
@@ -39,6 +41,8 @@
 	<string>Oura Seam saves sleep stages, blood oxygen, heart rate, heart rate variability and temperature from your ring to Apple Health with your permission.</string>
 	<key>OpenOuraBackgroundSyncDefault</key>
 	<string>$(OPEN_OURA_BACKGROUND_SYNC)</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
