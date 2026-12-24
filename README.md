@@ -6,6 +6,10 @@ A native iOS app and local web dashboard for Oura: sleep, activity, heart rate,
 HRV and long-term trends. Built with SwiftUI and Rust, with direct Bluetooth sync
 and on-device analysis.
 
+## Oura Seam
+
+This fork is built as **Oura Seam**: sleep and recovery data from an Oura Ring 4 into Apple Health, with no Oura app, account or membership. Build, pairing and the 7-day re-sign routine: [apps/ios/SEAM.md](apps/ios/SEAM.md).
+
 ## iPhone and Oura Ring 4
 
 ```mermaid
