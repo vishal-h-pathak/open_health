@@ -49,6 +49,16 @@ enum SummaryCache {
     }
 }
 
+/// Before the first sync there is no database, and the Rust summary reports that as
+/// an error ("opening DB"). That is the normal empty state, not a failure.
+enum EmptyState {
+    /// The text to show instead of `error`, or nil when `error` is a real failure.
+    static func message(error: String, databaseExists: Bool, hasKey: Bool) -> String? {
+        guard !databaseExists || error.hasPrefix("no decoded events") else { return nil }
+        return hasKey ? "No ring data yet. Sync your ring." : "No ring paired yet"
+    }
+}
+
 enum Core {
     /// The Rust summary includes local sleep estimates. Run it on a background queue.
     static func base() -> Summary {

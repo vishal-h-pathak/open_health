@@ -1092,7 +1092,15 @@ struct RootView: View {
                     }
 
                     if let err = s.error {
-                        ObsTag("no data"); Text(err).font(Obs.mono(13)).foregroundStyle(Obs.bad)
+                        ObsTag("no data")
+                        if let empty = EmptyState.message(
+                            error: err,
+                            databaseExists: FileManager.default.fileExists(atPath: DB.readPath()),
+                            hasKey: Keychain.loadKey() != nil) {
+                            Text(empty).font(Obs.mono(13)).foregroundStyle(Obs.ink2)
+                        } else {
+                            Text(err).font(Obs.mono(13)).foregroundStyle(Obs.bad)
+                        }
                     } else {
                         // digest headline
                         if let d = s.digest {
