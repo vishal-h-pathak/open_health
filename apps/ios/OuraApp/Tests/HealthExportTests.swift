@@ -197,7 +197,7 @@ final class HealthExportTests: XCTestCase {
         XCTAssertEqual(sample.quantity.doubleValue(for: .percent()), 0.97, accuracy: 0.0001)
         XCTAssertEqual(sample.startDate.timeIntervalSince1970, 1_800_000_000)
         XCTAssertEqual(sample.metadata?[HKMetadataKeySyncIdentifier] as? String, "openoura.spo2.120.1800000500")
-        night.spo2_packets = [packet(1_800_000_001, 97)]
+        night.spo2_packets = [packet(1_800_000_002, 97)]
         let adjusted = HealthExport.buildSamples(Summary(nights: [night]), types: [oxygen])
         let moved = HealthExport.samplesToSave(adjusted, existing: samples)
         XCTAssertEqual(moved.first?.metadata?[HKMetadataKeySyncVersion] as? Int, 2)
@@ -428,8 +428,6 @@ final class HealthExportTests: XCTestCase {
         other.ymd = "2026-10-12"
         other.captured_unix = 90 * 86_400
         XCTAssertTrue(stale(Summary(nights: [other])).isEmpty)
-        // Two rows claiming one recording are ambiguous.
-        XCTAssertTrue(stale(Summary(nights: [night, night])).isEmpty)
         full.modelErrors = ["Missing sleep data"]
         XCTAssertTrue(stale(full).isEmpty)
     }
@@ -583,13 +581,119 @@ final class HealthExportTests: XCTestCase {
         XCTAssertTrue(HealthExport.buildSamples(Summary(nights: [row]), types: [heart]).isEmpty)
     }
 
-    func testRemovingSamplesTurnsExportOff() {
-        let export = HealthExport.shared
-        let before = export.enabled
-        defer { export.enabled = before }
-        export.enabled = true
+    func testRemovingSamplesTurnsExportOff() throws {
+        // Even a mistake here cannot reach the phone's Health data.
+        XCTAssertTrue(HealthExport.storeWritesBlocked)
+        let suite = "HealthExportTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "health.export.enabled")
+        let removed = expectation(description: "injected remover")
+        let export = HealthExport(defaults: defaults) { done in
+            removed.fulfill()
+            done(nil)
+        }
+        XCTAssertTrue(export.enabled)
         export.removeExportedSamples()
         XCTAssertFalse(export.enabled)
-        XCTAssertFalse(UserDefaults.standard.bool(forKey: "health.export.enabled"))
+        XCTAssertFalse(defaults.bool(forKey: "health.export.enabled"))
+        wait(for: [removed], timeout: 5)
+    }
+
+    func testRingClockRestartDeletesNothing() {
+        // The same ring-clock range, captured five days apart, on different dates.
+        let old = full(night(start: 1_800_000_000, hours: 8), hr: [900, 1200], rhr: 50, hrv: 70)
+        let saved = reconcile([], old).stored
+        var later = full(night(start: 1_800_432_000, hours: 8), hr: [1500, 1800], rhr: 52, hrv: 65)
+        later.captured_unix = 1_800_100_000 + 5 * 86_400
+        later.spo2_packets = [OxygenPacket(ring_ds: 800, captured_unix: 1_800_432_500,
+                                           unix: 1_800_432_600, percent: 96)]
+        let result = reconcile(saved, later)
+        XCTAssertTrue(result.stale.isEmpty)
+        // Its partial staging is not suppressed by the older night either.
+        var partial = later
+        partial.stages_full = [2, 2]
+        let protected = HealthExport.protectExistingStages(Summary(nights: [partial]), existing: saved)
+        XCTAssertEqual(protected.nights.first?.stages_full, [2, 2])
+    }
+
+    func testSplitRecordingLeavesNoDuplicates() {
+        let start = 1_800_000_000.0
+        // Stages change every half hour, so old blocks cross the future gap.
+        var whole = full(night(start: start, hours: 8),
+                         hr: stride(from: 300.0, to: 28_800, by: 300).map { $0 }, rhr: 50, hrv: 70)
+        whole.stages_full = (0..<960).map { ($0 / 60) % 2 == 0 ? 2 : 3 }
+        let saved = reconcile([], whole).stored
+
+        var first = full(night(start: start, hours: 3),
+                         hr: stride(from: 300.0, to: 10_800, by: 300).map { $0 }, rhr: 50, hrv: 70)
+        var second = full(night(start: start + 14_400, hours: 4, rawStart: 144_100),
+                          hr: stride(from: 300.0, to: 14_400, by: 300).map { $0 }, rhr: 51, hrv: 68)
+        first.captured_unix = 1_800_120_000
+        second.captured_unix = 1_800_120_000
+        second.sleep_kind = "other"
+        second.spo2_packets = []
+
+        let summary = Summary(nights: [first, second])
+        let wanted = HealthExport.buildSamples(summary, types: HealthExport.shareTypes)
+        let stale = HealthExport.staleSamples(saved, wantedIDs: Set(wanted.map(id)), summary: summary)
+        var stored = Dictionary(uniqueKeysWithValues: saved.map { (id($0), $0) })
+        for sample in stale { stored[id(sample)] = nil }
+        for sample in HealthExport.samplesToSave(wanted, existing: saved) { stored[id(sample)] = sample }
+        XCTAssertEqual(Set(stored.keys), Set(wanted.map(id)))
+        // Readings from the gap between the two periods are gone.
+        let gap = Date(timeIntervalSince1970: start + 10_800)...Date(timeIntervalSince1970: start + 14_400)
+        XCTAssertTrue(stale.compactMap { $0 as? HKSample }.contains {
+            id($0).hasPrefix("openoura.hr.") && gap.contains($0.startDate)
+        })
+        XCTAssertFalse(stored.values.compactMap { $0 as? HKSample }.contains {
+            $0.startDate > gap.lowerBound && $0.startDate < gap.upperBound
+        })
+    }
+
+    /// A stored sample as HealthKit might hand it back.
+    private func roundTripped(_ object: HKObject, metadata: [String: Any]? = nil) -> HKObject {
+        let shift = 0.4
+        if let stage = object as? HKCategorySample {
+            return HKCategorySample(type: stage.categoryType, value: stage.value,
+                                    start: stage.startDate + shift, end: stage.endDate + shift,
+                                    device: stage.device, metadata: metadata ?? stage.metadata)
+        }
+        let sample = object as! HKQuantitySample
+        let unit = [HKUnit.percent(), .count().unitDivided(by: .minute()), .secondUnit(with: .milli)]
+            .first { sample.quantity.is(compatibleWith: $0) }!
+        let value = sample.quantity.doubleValue(for: unit) * (1 + 1e-9)
+        return HKQuantitySample(type: sample.quantityType, quantity: HKQuantity(unit: unit, doubleValue: value),
+                                start: sample.startDate + shift, end: sample.endDate + shift,
+                                device: sample.device, metadata: metadata ?? sample.metadata)
+    }
+
+    func testSecondExportOfTheSameDataChangesNothing() {
+        let row = full(night(start: 1_800_000_000, hours: 8), hr: [900, 1200, 1500], rhr: 50, hrv: 70)
+        let saved = reconcile([], row).stored.map { roundTripped($0) }
+        let summary = Summary(nights: [row])
+        let wanted = HealthExport.buildSamples(HealthExport.protectExistingStages(summary, existing: saved),
+                                               types: HealthExport.shareTypes)
+        XCTAssertEqual(wanted.count, saved.count)
+        XCTAssertTrue(HealthExport.samplesToSave(wanted, existing: saved).isEmpty)
+        XCTAssertTrue(HealthExport.staleSamples(saved, wantedIDs: Set(wanted.map(id)), summary: summary).isEmpty)
+    }
+
+    func testUnreadableRecordingMetadataIsNeverDeleted() {
+        let row = full(night(start: 1_800_000_000, hours: 8), hr: [900], rhr: 50, hrv: 70)
+        let saved = reconcile([], row).stored
+        let huge = String(Int64.max)
+        for value in ["100.1800100000", "100.288100.1800100000.7", "100..1800100000", "a.b.c", "",
+                      "100.288100.\(Int64.min)", "\(huge).\(huge).\(huge)"] {
+            let legacy = saved.map { object -> HKObject in
+                var metadata = object.metadata ?? [:]
+                metadata["OpenOuraSleepCapture"] = value
+                return roundTripped(object, metadata: metadata)
+            }
+            let summary = Summary(nights: [row])
+            XCTAssertTrue(HealthExport.staleSamples(legacy, wantedIDs: [], summary: summary).isEmpty, value)
+            _ = HealthExport.samplesToSave(saved, existing: legacy)
+            _ = HealthExport.protectExistingStages(summary, existing: legacy)
+        }
     }
 }

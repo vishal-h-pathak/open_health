@@ -19,7 +19,11 @@ final class HealthExport: ObservableObject {
     /// On every sample: the ring recording it came from, "rawStart.rawEnd.captured".
     private static let recordingKey = "OpenOuraSleepCapture"
     /// Later syncs of one recording are captured within this long of each other.
-    private static let recordingSyncWindow: Int64 = 14 * 86_400
+    private static let recordingSyncWindow: Double = 14 * 86_400
+    /// How far a saved sample may sit from the recording that replaces it.
+    private static let wallClockSlack: TimeInterval = 86_400
+    /// Tests must never change the Health data of the phone they run on.
+    static let storeWritesBlocked = NSClassFromString("XCTestCase") != nil
     /// Marks every sample as ours: "ring", or "ring-estimated" for sleep stages
     /// that were estimated on this iPhone.
     static let originKey = "OuraSeamOrigin"
@@ -36,15 +40,22 @@ final class HealthExport: ObservableObject {
     }()
 
     @Published var enabled: Bool {
-        didSet { UserDefaults.standard.set(enabled, forKey: Self.enabledKey) }
+        didSet { defaults.set(enabled, forKey: Self.enabledKey) }
     }
     @Published var status: String = ""
 
     private let store = HKHealthStore()
     private let queue = DispatchQueue(label: "md.thomas.openoura.health", qos: .utility)
 
-    private init() {
-        enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+    typealias Remover = (@escaping (Error?) -> Void) -> Void
+    private let defaults: UserDefaults
+    private let remover: Remover?
+
+    /// The app uses `shared`. Tests pass their own defaults and remover.
+    init(defaults: UserDefaults = .standard, remover: Remover? = nil) {
+        self.defaults = defaults
+        self.remover = remover
+        enabled = defaults.bool(forKey: Self.enabledKey)
     }
 
     // appleSleepingWristTemperature is deliberately absent. HealthKit does not let
@@ -159,25 +170,42 @@ final class HealthExport: ObservableObject {
         enabled = false
         queue.async { [weak self] in
             guard let self else { return }
-            let group = DispatchGroup()
-            var errorText: String?
-            for type in Self.reconciliationTypes(canShare: self.canShare) {
-                group.enter()
-                self.allOurs(type) { samples, error in
-                    if let error { errorText = error.localizedDescription; group.leave(); return }
-                    guard !samples.isEmpty else { group.leave(); return }
-                    self.store.delete(samples) { _, err in
-                        if let err { errorText = err.localizedDescription }
-                        group.leave()
-                    }
+            let finish: (Error?) -> Void = { error in
+                DispatchQueue.main.async {
+                    self.defaults.removeObject(forKey: Self.fingerprintKey)
+                    self.status = error?.localizedDescription
+                        ?? "Removed Oura Seam samples from Apple Health. Export is off."
+                    dlog("health", self.status)
                 }
             }
-            group.notify(queue: .main) {
-                UserDefaults.standard.removeObject(forKey: Self.fingerprintKey)
-                self.status = errorText ?? "Removed Oura Seam samples from Apple Health. Export is off."
-                dlog("health", self.status)
+            if let remover = self.remover { remover(finish) } else { self.removeFromStore(completion: finish) }
+        }
+    }
+
+    private func removeFromStore(completion: @escaping (Error?) -> Void) {
+        let group = DispatchGroup()
+        var failure: Error?
+        for type in Self.reconciliationTypes(canShare: canShare) {
+            group.enter()
+            allOurs(type) { samples, error in
+                if let error { failure = error; group.leave(); return }
+                guard !samples.isEmpty else { group.leave(); return }
+                self.delete(samples) { error in
+                    if let error { failure = error }
+                    group.leave()
+                }
             }
         }
+        group.notify(queue: queue) { completion(failure) }
+    }
+
+    private static let blockedWrite = NSError(domain: "open_oura", code: 4,
+        userInfo: [NSLocalizedDescriptionKey: "Apple Health changes are disabled during tests."])
+
+    /// The only path to a HealthKit delete.
+    private func delete(_ samples: [HKObject], completion: @escaping (Error?) -> Void) {
+        guard !Self.storeWritesBlocked else { completion(Self.blockedWrite); return }
+        store.delete(samples) { _, error in completion(error) }
     }
 
     private func authorize(completion: @escaping (Bool, Error?) -> Void) {
@@ -247,7 +275,7 @@ final class HealthExport: ObservableObject {
             guard DispatchQueue.main.sync(execute: { WorkCoordinator.shared.available && self.enabled }),
                   types.allSatisfy(canShare) else { return }
             group.enter()
-            store.delete(stale) { _, error in
+            delete(stale) { error in
                 writeError = error
                 group.leave()
             }
@@ -271,6 +299,7 @@ final class HealthExport: ObservableObject {
 
     private func saveSamples(_ samples: [HKObject]) -> Error? {
         guard !samples.isEmpty else { return nil }
+        guard !Self.storeWritesBlocked else { return Self.blockedWrite }
         let group = DispatchGroup()
         var failure: Error?
         group.enter()
@@ -286,15 +315,18 @@ final class HealthExport: ObservableObject {
     }
 
     static func protectExistingStages(_ summary: Summary, existing: [HKObject]) -> Summary {
-        let staged = existing.compactMap { sample -> String? in
+        let staged = existing.compactMap { sample -> (recording: Recording, stage: HKCategorySample)? in
             guard let stage = sample as? HKCategorySample,
-                  stage.value != HKCategoryValueSleepAnalysis.inBed.rawValue else { return nil }
-            return stage.metadata?[recordingKey] as? String
+                  stage.value != HKCategoryValueSleepAnalysis.inBed.rawValue,
+                  let recording = Recording(saved: stage.metadata?[recordingKey]) else { return nil }
+            return (recording, stage)
         }
         var result = summary
         for i in result.nights.indices {
             let night = result.nights[i]
-            if !night.stagingComplete, staged.contains(where: { sameRecording($0, recording(night)) }) {
+            guard !night.stagingComplete, let recording = Recording(night),
+                  let (start, end) = nightInterval(night) else { continue }
+            if staged.contains(where: { $0.recording.matches(recording) && isNear($0.stage, start: start, end: end) }) {
                 result.nights[i].stages = nil
                 result.nights[i].stages_full = nil
             }
@@ -303,32 +335,46 @@ final class HealthExport: ObservableObject {
     }
 
     /// Our samples that the current analysis of the same recording no longer wants.
-    /// A sample goes only if the recording still has data of that kind, or the
-    /// period no longer qualifies for it, so missing inputs never erase history.
+    /// "The same recording" needs matching ring-clock ranges and wall-clock times,
+    /// because the ring clock starts again after a reset. A recording may now be
+    /// split into several periods. A sample goes only if the periods it touches
+    /// (all of them, if it lies between two) still have data of that kind, or no
+    /// longer qualify for it, so missing inputs never erase history.
     static func staleSamples(_ existing: [HKObject], wantedIDs: Set<String>, summary: Summary) -> [HKObject] {
         guard summary.error == nil, summary.modelErrors.isEmpty else { return [] }
-        let rows = summary.nights.map { (night: $0, recording: recording($0)) }
-        return existing.filter { sample in
-            guard let id = syncID(sample), id.hasPrefix(syncPrefix), !wantedIDs.contains(id) else { return false }
+        let rows = summary.nights.compactMap { night -> (night: NightRow, recording: Recording, start: Date, end: Date)? in
+            guard let recording = Recording(night), let (start, end) = nightInterval(night) else { return nil }
+            return (night, recording, start, end)
+        }
+        return existing.filter { object in
+            guard let id = syncID(object), id.hasPrefix(syncPrefix), !wantedIDs.contains(id),
+                  let sample = object as? HKSample else { return false }
             let quantity = (sample as? HKQuantitySample)?.quantityType.identifier
             if quantity == HKQuantityTypeIdentifier.heartRateVariabilitySDNN.rawValue {
                 return id.hasPrefix(syncPrefix + "hrv.")
             }
-            let matches = rows.filter { sameRecording(sample.metadata?[recordingKey], $0.recording) }
-            guard matches.count == 1, let night = matches.first?.night else { return false }
-            if night.isRest { return true }
-            if let stage = sample as? HKCategorySample {
-                // Wait for the replacement in-bed sample, and for complete staging
-                // before dropping stages.
-                guard wantedIDs.contains(syncPrefix + "sleep.inbed.\(recordingID(night))") else { return false }
-                return stage.value == HKCategoryValueSleepAnalysis.inBed.rawValue
-                    || (night.stagingComplete && night.hasHypnogram)
+            guard let saved = Recording(saved: sample.metadata?[recordingKey]) else { return false }
+            let matches = rows.filter {
+                saved.matches($0.recording) && isNear(sample, start: $0.start, end: $0.end)
             }
-            if id.hasPrefix(syncPrefix + "hr.") { return !(night.series_t?.hr.isEmpty ?? true) }
-            if id.hasPrefix(syncPrefix + "hrv.") { return night.hrv_ms != nil }
-            if id.hasPrefix(syncPrefix + "rhr.") { return night.isSideSleep || night.rhr != nil }
-            if id.hasPrefix(syncPrefix + "spo2.") { return !(night.spo2_packets ?? []).isEmpty }
-            return false
+            guard !matches.isEmpty else { return false }
+            let touched = matches.filter { sample.startDate <= $0.end && sample.endDate >= $0.start }
+            return (touched.isEmpty ? matches : touched).allSatisfy { match in
+                let night = match.night
+                if night.isRest { return true }
+                if let stage = sample as? HKCategorySample {
+                    // Wait for the replacement in-bed sample, and for complete
+                    // staging before dropping stages.
+                    guard wantedIDs.contains(syncPrefix + "sleep.inbed.\(recordingID(night))") else { return false }
+                    return stage.value == HKCategoryValueSleepAnalysis.inBed.rawValue
+                        || (night.stagingComplete && night.hasHypnogram)
+                }
+                if id.hasPrefix(syncPrefix + "hr.") { return !(night.series_t?.hr.isEmpty ?? true) }
+                if id.hasPrefix(syncPrefix + "hrv.") { return night.hrv_ms != nil }
+                if id.hasPrefix(syncPrefix + "rhr.") { return night.isSideSleep || night.rhr != nil }
+                if id.hasPrefix(syncPrefix + "spo2.") { return !(night.spo2_packets ?? []).isEmpty }
+                return false
+            }
         }
     }
 
@@ -347,8 +393,14 @@ final class HealthExport: ObservableObject {
             }
             guard let new = sample as? HKSample, let prior = old as? HKSample,
                   new.sampleType == prior.sampleType else { continue }
-            let same = sameRecording(prior.metadata?[recordingKey], new.metadata?[recordingKey] as? String)
-            let moved = new.startDate != prior.startDate || new.endDate != prior.endDate
+            var same = false
+            if let a = Recording(saved: prior.metadata?[recordingKey]),
+               let b = Recording(saved: new.metadata?[recordingKey]) {
+                same = a.matches(b) && isNear(prior, start: new.startDate, end: new.endDate)
+            }
+            // HealthKit may not return dates and numbers bit for bit.
+            let moved = abs(new.startDate.timeIntervalSince(prior.startDate)) > 1
+                || abs(new.endDate.timeIntervalSince(prior.endDate)) > 1
             var metadata = new.metadata ?? [:]
             metadata[HKMetadataKeySyncVersion] = (prior.metadata?[HKMetadataKeySyncVersion] as? Int ?? 1) + 1
             if let stage = new as? HKCategorySample, let before = prior as? HKCategorySample {
@@ -359,7 +411,7 @@ final class HealthExport: ObservableObject {
                                                start: stage.startDate, end: stage.endDate,
                                                device: stage.device, metadata: metadata)
             } else if let value = new as? HKQuantitySample, let before = prior as? HKQuantitySample {
-                guard same, moved || value.quantity.compare(before.quantity) != .orderedSame else { continue }
+                guard same, moved || differs(value.quantity, before.quantity) else { continue }
                 pending[id] = HKQuantitySample(type: value.quantityType, quantity: value.quantity,
                                                start: value.startDate, end: value.endDate,
                                                device: value.device, metadata: metadata)
@@ -379,12 +431,21 @@ final class HealthExport: ObservableObject {
         store.execute(query)
     }
 
+    private static func differs(_ a: HKQuantity, _ b: HKQuantity) -> Bool {
+        let units: [HKUnit] = [.percent(), HKUnit.count().unitDivided(by: .minute()), .secondUnit(with: .milli)]
+        guard let unit = units.first(where: { a.is(compatibleWith: $0) && b.is(compatibleWith: $0) }) else {
+            return a.compare(b) != .orderedSame
+        }
+        let x = a.doubleValue(for: unit), y = b.doubleValue(for: unit)
+        return abs(x - y) > 1e-6 * max(abs(x), abs(y))
+    }
+
     private static func nightFingerprint(_ night: NightRow) -> String {
         var digest = SHA256()
         let bounds = "\(night.start_unix ?? 0):\(night.end_unix ?? 0):\(night.stages_t0_unix ?? 0):\(night.isRest):\(night.isSideSleep)"
         digest.update(data: Data(bounds.utf8))
         digest.update(data: Data((night.staging_source ?? "").utf8))
-        digest.update(data: Data((recording(night) ?? "").utf8))
+        digest.update(data: Data((Recording(night)?.text ?? "").utf8))
         for point in night.series_t?.hr ?? [] {
             digest.update(data: Data("|\(point)".utf8))
         }
@@ -467,7 +528,7 @@ final class HealthExport: ObservableObject {
         var values: [String: Any] = [HKMetadataKeySyncIdentifier: Self.syncPrefix + id,
                                      HKMetadataKeySyncVersion: 1,
                                      originKey: origin]
-        values[recordingKey] = recording(night)
+        values[recordingKey] = Recording(night)?.text
         return values
     }
 
@@ -477,21 +538,40 @@ final class HealthExport: ObservableObject {
         "\(night.raw_start_ds ?? night.start_ds ?? 0)"
     }
 
-    private static func recording(_ night: NightRow) -> String? {
-        guard let start = night.raw_start_ds ?? night.start_ds else { return nil }
-        let end = max(start, night.raw_end_ds ?? night.end_ds ?? start)
-        return "\(start).\(end).\(night.captured_unix ?? 0)"
+    /// A ring-clock range and when it was last captured.
+    private struct Recording {
+        let start: Int64
+        let end: Int64
+        let captured: Int64
+
+        init?(_ night: NightRow) {
+            guard let start = night.raw_start_ds ?? night.start_ds else { return nil }
+            self.start = start
+            end = max(start, night.raw_end_ds ?? night.end_ds ?? start)
+            captured = night.captured_unix ?? 0
+        }
+
+        /// Anything but three whole numbers is ignored.
+        init?(saved value: Any?) {
+            guard let parts = (value as? String)?.split(separator: ".", omittingEmptySubsequences: false),
+                  parts.count == 3, let start = Int64(parts[0]), let end = Int64(parts[1]),
+                  let captured = Int64(parts[2]) else { return nil }
+            self.start = start
+            self.end = end
+            self.captured = captured
+        }
+
+        var text: String { "\(start).\(end).\(captured)" }
+
+        func matches(_ other: Recording) -> Bool {
+            start <= other.end && other.start <= end
+                && abs(Double(captured) - Double(other.captured)) <= HealthExport.recordingSyncWindow
+        }
     }
 
-    /// Overlapping ring-clock ranges, captured close together. The capture time
-    /// guards against the ring clock repeating after a restart.
-    private static func sameRecording(_ saved: Any?, _ current: String?) -> Bool {
-        func parse(_ text: String?) -> [Int64]? {
-            let parts = text?.split(separator: ".").compactMap { Int64($0) }
-            return parts?.count == 3 ? parts : nil
-        }
-        guard let a = parse(saved as? String), let b = parse(current) else { return false }
-        return a[0] <= b[1] && b[0] <= a[1] && abs(a[2] - b[2]) <= recordingSyncWindow
+    private static func isNear(_ sample: HKSample, start: Date, end: Date) -> Bool {
+        sample.startDate >= start.addingTimeInterval(-wallClockSlack)
+            && sample.endDate <= end.addingTimeInterval(wallClockSlack)
     }
 
     private static func origin(_ sample: HKObject) -> String? {
