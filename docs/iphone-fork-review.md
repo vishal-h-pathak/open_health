@@ -79,9 +79,9 @@ Otherwise, it selects the longest sleep on that day. Remaining periods inside th
 The report labels other sleep separately. Periods under 15 minutes or with only awake stages count as rest.
 
 The app includes naps and other sleep in Apple Health. It skips new sleep entries for rest.
-If a later edit changes a sleep period to rest, the app keeps earlier Health entries.
-When a clock correction moves a full recording, the app checks its source before replacing intervals.
-Older entries without a matching source can keep their previous times.
+If a later edit changes a sleep period to rest, the app removes its Health entries.
+When a bedtime edit or clock correction moves a recording, the app replaces its earlier entries.
+It leaves entries from a different recording unchanged.
 
 ### Sync after an alarm
 

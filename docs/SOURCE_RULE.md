@@ -2,25 +2,26 @@
 
 This rule is for Plates and any other app that reads Apple Health on a phone that runs Oura Seam.
 
-1. **Inside an Apple Watch workout** (from `HKWorkout.startDate` to `endDate`, workout recorded on an Apple Watch), ignore ring samples.
-2. **Inside a sleep period** (from its start to its end), prefer ring samples over Watch and iPhone samples for sleep stages, heart rate, HRV, blood oxygen and temperature. Use other sources where the ring has nothing.
+1. **Inside an Apple Watch workout** (a workout recorded on an Apple Watch), ignore ring point samples and cut the workout time out of ring sleep intervals.
+2. **Inside a ring sleep period**, prefer ring samples over Watch and iPhone samples for sleep stages, heart rate, HRV and blood oxygen. Use other sources where the ring has nothing. Resting heart rate follows the same preference for the main sleep.
 3. **Steps, active energy and workouts never come from the ring.**
 
-Rule 1 wins if a workout overlaps a sleep period.
+Rule 1 wins if a workout overlaps a sleep period. Find the sleep periods first, from the unclipped samples, then apply rule 1.
+
+All windows are half-open: the start is inside and the end is not. One exception: the ring stamps HRV and resting heart rate exactly at the end of a sleep period, so a ring sample at that instant belongs to the period.
 
 ## What the ring writes
 
 | Type | Samples |
 | --- | --- |
 | Sleep analysis | In bed, Core, Deep, REM, Awake. Naps included. |
-| Heart rate | Sleep periods only. Times are approximate, about one value per 5 minutes. |
-| HRV (RMSSD, iOS 27 or later) | One per sleep period, at its end. |
-| Resting heart rate | One per sleep period, at its end. |
+| Heart rate | Sleep periods only, at the ring's recorded times, about one per 5 minutes. A night without timed readings has none. |
+| HRV (RMSSD, iOS 27 or later) | One per sleep period, naps included, at its end. |
+| Resting heart rate | Main sleep only, at its end. |
 | Oxygen saturation | Direct ring readings. |
 
-Treat both ends of a period as inside it, so the values stamped at its end count.
-A ring sleep period is one Oura Seam `inBed` sample.
-Oura Seam writes no temperature, because HealthKit does not let apps write `appleSleepingWristTemperature`.
+A ring sleep period is one Oura Seam `inBed` sample. Rest periods produce nothing.
+The ring writes no temperature, because HealthKit does not let apps write `appleSleepingWristTemperature`.
 
 ## How to detect a ring sample
 
@@ -41,16 +42,54 @@ func isRing(_ sample: HKSample) -> Bool {
         || sample.sourceRevision.source.bundleIdentifier == "dev.jarvis.ouraseam"
 }
 
-func isWatchWorkout(_ workout: HKWorkout) -> Bool {
-    workout.sourceRevision.productType?.hasPrefix("Watch") == true
+/// Step 1. Take the sleep periods from the samples as queried, before rule 1.
+func ringSleepPeriods(_ sleep: [HKCategorySample]) -> [DateInterval] {
+    sleep.filter { isRing($0) && $0.value == HKCategoryValueSleepAnalysis.inBed.rawValue }
+        .map { DateInterval(start: $0.startDate, end: $0.endDate) }
 }
 
-/// Rule 1. Apply this to the results of a query.
-func droppingRingSamplesInWorkouts(_ samples: [HKSample], workouts: [HKWorkout]) -> [HKSample] {
-    let windows = workouts.filter(isWatchWorkout).map { DateInterval(start: $0.startDate, end: $0.endDate) }
-    return samples.filter { sample in
-        let span = DateInterval(start: sample.startDate, end: sample.endDate)
-        return !(isRing(sample) && windows.contains { $0.intersects(span) })
+func watchWorkoutWindows(_ workouts: [HKWorkout]) -> [DateInterval] {
+    workouts.filter { $0.sourceRevision.productType?.hasPrefix("Watch") == true }
+        .map { DateInterval(start: $0.startDate, end: $0.endDate) }
+}
+
+/// Rule 1 for heart rate, HRV, resting heart rate and blood oxygen: drop.
+func applyingWorkouts(_ points: [HKQuantitySample], windows: [DateInterval]) -> [HKQuantitySample] {
+    points.filter { sample in
+        !isRing(sample) || !windows.contains { $0.start <= sample.startDate && sample.startDate < $0.end }
+    }
+}
+
+/// Rule 1 for a ring sleep interval: keep the parts outside every workout.
+func applyingWorkouts(_ interval: DateInterval, windows: [DateInterval]) -> [DateInterval] {
+    var parts = [interval]
+    for window in windows {
+        parts = parts.flatMap { part -> [DateInterval] in
+            guard window.start < part.end, part.start < window.end else { return [part] }
+            var left: [DateInterval] = []
+            if part.start < window.start { left.append(DateInterval(start: part.start, end: window.start)) }
+            if window.end < part.end { left.append(DateInterval(start: window.end, end: part.end)) }
+            return left
+        }
+    }
+    return parts
+}
+
+/// Rule 2. Call once per quantity type, after rule 1. Where the ring has a value
+/// in a sleep period, other sources are dropped for that period.
+func preferringRing(_ points: [HKQuantitySample], periods: [DateInterval]) -> [HKQuantitySample] {
+    func belongs(_ sample: HKSample, to period: DateInterval) -> Bool {
+        period.start <= sample.startDate
+            && (sample.startDate < period.end || (isRing(sample) && sample.startDate == period.end))
+    }
+    let covered = periods.filter { period in points.contains { isRing($0) && belongs($0, to: period) } }
+    return points.filter { sample in isRing(sample) || !covered.contains { belongs(sample, to: $0) } }
+}
+
+/// Rule 2 for sleep stages: drop other sources that overlap a ring sleep period.
+func preferringRing(_ sleep: [HKCategorySample], periods: [DateInterval]) -> [HKCategorySample] {
+    sleep.filter { sample in
+        isRing(sample) || !periods.contains { sample.startDate < $0.end && $0.start < sample.endDate }
     }
 }
 ```
