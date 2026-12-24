@@ -32,13 +32,13 @@
 	<key>MinimumOSVersion</key>
 	<string>17.0</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Open Oura connects to your Oura ring over Bluetooth to read your health data on-device.</string>
+	<string>Oura Seam connects to your Oura ring over Bluetooth to read your health data on-device.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>Open Oura connects to your Oura ring over Bluetooth to read your health data on-device.</string>
+	<string>Oura Seam connects to your Oura ring over Bluetooth to read your health data on-device.</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Open Oura can read selected Apple Health data to compare it with your ring metrics on-device.</string>
+	<string>Oura Seam can read selected Apple Health data to compare it with your ring metrics on-device.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Oura Seam saves sleep stages, blood oxygen, heart rate, heart rate variability and temperature from your ring to Apple Health with your permission.</string>
+	<string>Oura Seam saves sleep stages, blood oxygen, heart rate during sleep, resting heart rate and heart rate variability from your ring to Apple Health with your permission.</string>
 	<key>OpenOuraBackgroundSyncDefault</key>
 	<string>$(OPEN_OURA_BACKGROUND_SYNC)</string>
 	<key>UIFileSharingEnabled</key>

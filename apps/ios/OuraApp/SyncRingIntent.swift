@@ -3,7 +3,7 @@ import Foundation
 
 struct SyncRingIntent: AppIntent {
     static let title: LocalizedStringResource = "Sync Ring"
-    static let description = IntentDescription("Sync the ring you paired in Open Oura. Keep it near your iPhone.")
+    static let description = IntentDescription("Sync the ring you paired in Oura Seam. Keep it near your iPhone.")
     static let openAppWhenRun = false
 
     @available(iOS 26.0, *)
@@ -13,7 +13,7 @@ struct SyncRingIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let complete = try await BackgroundRingSync.shared.syncFromShortcut()
         if !complete {
-            return .result(dialog: "Ring sync finished. Return to Open Oura to retry the Apple Health export.")
+            return .result(dialog: "Ring sync finished. Return to Oura Seam to retry the Apple Health export.")
         }
         return .result(dialog: "Ring sync finished.")
     }

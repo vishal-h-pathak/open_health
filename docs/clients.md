@@ -138,6 +138,12 @@ which is why Oura's own app has no per-night HRV trend either.
 
 ## Known gaps
 
+### Apple Health export in this iPhone fork
+
+The iPhone app writes only sleep stages, heart rate during sleep, HRV, resting heart rate and
+blood oxygen. It does not write workouts, steps, calories or distance. Android keeps its
+earlier export. See [the source rule](SOURCE_RULE.md).
+
 ### Sleep and readiness in this iPhone fork
 
 ```mermaid
@@ -188,8 +194,7 @@ The app keeps the user's choice if they change this setting in their profile.
 - **Advanced & debugging**: on-ring feature toggles (`/api/feature`) and the per-type
   event stream. Profile editing is native on iOS and Android, including optional health
   import for height and weight (plus date of birth and biological sex on iOS), plus optional
-  export of workouts (add/remove as detections change), sleep stages, heart rate, HRV,
-  resting HR, steps, calories, and distance.
+  export to the platform health store (the two native clients differ, see Known gaps).
 
 ### Android-specific divergences (deliberate, not bugs)
 
