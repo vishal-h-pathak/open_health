@@ -241,10 +241,13 @@ enum DB {
 
 /// The ring auth key (exported from the desktop client) kept in the Keychain.
 enum Keychain {
-    private static let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrAccount as String: "ring-auth-key"
-    ]
+    static let account = "ring-auth-key"
+    static let pendingAccount = "ring-auth-key-pending"
+    static let previousAccount = "ring-auth-key-previous"
+
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
+    }
 
     static func accessibility(background: Bool) -> CFString {
         background ? kSecAttrAccessibleAfterFirstUnlock : kSecAttrAccessibleWhenUnlocked
@@ -252,31 +255,46 @@ enum Keychain {
 
     static func setBackgroundAccess(_ enabled: Bool) -> OSStatus {
         let attributes = [kSecAttrAccessible as String: accessibility(background: enabled)]
-        return SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        return SecItemUpdate(query(account) as CFDictionary, attributes as CFDictionary)
     }
 
-    @MainActor static func saveKey(_ hex: String) -> OSStatus {
+    @MainActor static func saveKey(_ hex: String, account: String = Keychain.account) -> OSStatus {
         let attributes: [String: Any] = [
             kSecValueData as String: Data(hex.utf8),
             kSecAttrAccessible as String: accessibility(background: BackgroundRingSync.shared.enabled)
         ]
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        let status = SecItemUpdate(query(account) as CFDictionary, attributes as CFDictionary)
         guard status == errSecItemNotFound else { return status }
-        return SecItemAdd(query.merging(attributes) { _, value in value } as CFDictionary, nil)
+        return SecItemAdd(query(account).merging(attributes) { _, value in value } as CFDictionary, nil)
     }
 
-    static func clearKey() {
-        SecItemDelete(query as CFDictionary)
+    static func clearKey(account: String = Keychain.account) {
+        SecItemDelete(query(account) as CFDictionary)
     }
 
-    static func loadKey() -> String? {
-        var q = query
+    static func loadKey(account: String = Keychain.account) -> String? {
+        var q = query(account)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
               let data = out as? Data, let s = String(data: data, encoding: .utf8) else { return nil }
         return s
+    }
+}
+
+extension KeySlot {
+    static func keychain(_ account: String) -> KeySlot {
+        KeySlot(load: { Keychain.loadKey(account: account) },
+                save: { Keychain.saveKey($0, account: account) },
+                clear: { Keychain.clearKey(account: account) })
+    }
+}
+
+extension KeyLedger {
+    static var live: KeyLedger {
+        KeyLedger(current: .keychain(Keychain.account), pending: .keychain(Keychain.pendingAccount),
+                  previous: .keychain(Keychain.previousAccount), defaults: .standard, keyFile: RingKeyFile.url)
     }
 }
 
@@ -345,9 +363,10 @@ final class RingSync: ObservableObject {
     @Published private(set) var exportStatus: String?
     @Published var connectionIssue: String?
     @Published var lastReport: SyncReport?
-    /// Set when the last pairing attempt left open that the ring already holds the
-    /// key in `ring.key`, so it can be saved for sync without pairing.
-    @Published private(set) var offerKeyFileSync = false
+    @Published private(set) var pairing = false
+    /// Mirrors of `KeyLedger`, so the pairing screen updates when they change.
+    @Published private(set) var installAttempted = KeyLedger.live.installAttempted
+    @Published private(set) var hasPendingKey = KeyLedger.live.pending.load() != nil
     @Published private(set) var lastSuccessfulSyncAt: Date?
     /// Serial of the ring this phone last talked to.
     @Published private(set) var knownSerial: String? = UserDefaults.standard.string(forKey: "ring.serial")
@@ -376,6 +395,7 @@ final class RingSync: ObservableObject {
     private var progressStage = ""
     // Battery bookkeeping for the current run, filled by `transfer`.
     private var authenticatedRing = false
+    private var rejectedKey = false
     private var sessionSerial: String?
     private var liveBattery: LiveBattery?
     private var liveBatteryAt = Date()
@@ -387,7 +407,7 @@ final class RingSync: ObservableObject {
         paused = true
         session?.cancel(reason: "paused")
         transport?.abort()
-        status = "Sync paused. Return to the app to resume."
+        status = pairing ? "Stopping pairing…" : "Sync paused. Return to the app to resume."
     }
 
 
@@ -532,32 +552,49 @@ final class RingSync: ObservableObject {
         UserDefaults.standard.set(serial, forKey: "ring.serial")
     }
 
-    /// Adopt a **factory-reset** ring from the phone alone: connect, install a freshly
-    /// minted 16-byte auth key, and save it to the Keychain. Returns the key as 32 hex
-    /// characters so the UI can offer a backup — it is the only copy, and a lost key
-    /// costs another factory reset.
+    func refreshKeyState() {
+        installAttempted = KeyLedger.live.installAttempted
+        hasPendingKey = KeyLedger.live.pending.load() != nil
+    }
+
+    /// The ring authenticated with `key`: adopt it (see `KeyLedger`).
+    @discardableResult
+    private func adopt(_ key: String) -> RingKeyFile.Adoption {
+        let adoption = KeyLedger.live.authenticated(with: key)
+        refreshKeyState()
+        return adoption
+    }
+
+    /// Adopt a **factory-reset** ring from the phone alone: connect, install a 16-byte
+    /// auth key and save it to the Keychain. Returns the key as 32 hex characters.
     ///
-    /// `existingKeyHex` re-installs a key you already hold instead of minting one.
-    /// A ring that still holds a key rejects this; reset it first. `keyFile` is the
-    /// file that key came from, deleted once the Keychain holds the key.
-    func pair(existingKeyHex: String? = nil, keyFile: URL? = nil) async -> String? {
+    /// `existingKeyHex` installs a key already held. Without one, a key is minted and
+    /// stored as pending before it is sent, so a failed attempt never loses it.
+    ///
+    /// The Rust `pair` succeeds only after the ring has authenticated with the new key,
+    /// so success here is an authenticated check and the key file can be deleted.
+    func pair(existingKeyHex: String? = nil) async -> String? {
         guard !busy else { return nil }
-        // The Rust core mints a key when given none or a blank one. Never do that
-        // while a key file is waiting to be installed.
-        if (existingKeyHex ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           RingKeyFile.state(at: RingKeyFile.url) != .absent {
-            status = "ring.key is in this app’s Documents folder, so no new key was created."
+        let given = existingKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let minting = (given ?? "").isEmpty
+        let ledger = KeyLedger.live
+        let fileAppeared = "ring.key is in this app’s Documents folder, so no new key was created."
+        if minting, RingKeyFile.state(at: ledger.keyFile) != .absent {
+            status = fileAppeared
             return nil
         }
         guard WorkCoordinator.shared.available else { status = "paused — open the app to pair"; return nil }
         connectionIssue = nil
-        offerKeyFileSync = false
+        lastReport = nil
         busy = true
+        pairing = true
         paused = false
         await WorkGate.shared.acquire()
         IdleTimerLock.acquire("ring-pair")
         defer {
             busy = false
+            pairing = false
+            refreshKeyState()
             IdleTimerLock.release("ring-pair")
             Task { await WorkGate.shared.release() }
             WorkCoordinator.shared.endCleanup()
@@ -577,13 +614,16 @@ final class RingSync: ObservableObject {
             try await t.connect()
         } catch {
             dlog("pair", "BLE connect FAILED: \(error)")
-            if case BLEError.poweredOff = error {
+            if paused {
+                status = "Pairing cancelled. Nothing was sent to your ring."
+            } else if case BLEError.poweredOff = error {
                 status = "Bluetooth unavailable — check power and permission in Settings"
             } else {
                 status = "couldn't connect (\(error)) — put the reset ring on its charger next to this iPhone"
             }
             return nil
         }
+        guard !paused else { status = "Pairing cancelled. Nothing was sent to your ring."; return nil }
 
         let s = RingSession(writer: RingWriter(t))
         session = s
@@ -593,78 +633,108 @@ final class RingSync: ObservableObject {
             s.cancel(reason: "transport closed")
         }
 
-        status = keyFile == nil ? "installing a new key…" : "installing the key from ring.key…"
+        // Checked again here: the Mac may have copied ring.key in during the scan.
+        let key: String
+        if minting {
+            guard let minted = ledger.keyForMinting() else {
+                status = RingKeyFile.state(at: ledger.keyFile) != .absent
+                    ? fileAppeared : "This iPhone could not store a new key. Nothing was sent to your ring."
+                return nil
+            }
+            key = minted
+        } else {
+            key = given ?? ""
+        }
+        let fromFile = !minting && RingKeyFile.read(at: ledger.keyFile) == key
+        if fromFile { ledger.markInstallAttempt() }
+        refreshKeyState()
+
+        status = fromFile ? "installing the key from ring.key…" : "installing a new key…"
         do {
-            let report = try await s.pair(existingKeyHex: existingKeyHex)
+            let report = try await s.pair(existingKeyHex: key)
             // Persist BEFORE anything else can fail: the ring now holds this key and
             // will not hand it back.
-            let adoption = keyFile.map {
-                RingKeyFile.adopt(report.keyHex, from: $0, save: Keychain.saveKey, load: Keychain.loadKey)
-            }
-            let saved = adoption.map { $0 != .notSaved } ?? (Keychain.saveKey(report.keyHex) == errSecSuccess)
+            let adoption = adopt(report.keyHex)
             BatteryMonitor.shared.reset()
             rememberSerial(report.serial)
             rememberPeripheral(t.connectedPeripheralID)
-            guard saved else {
-                if keyFile != nil {
-                    offerKeyFileSync = true
-                    status = "Paired, but this iPhone could not save the key. ring.key was kept. Unlock this iPhone, then tap Use key file for sync."
-                    return nil
-                }
-                status = "Paired, but this iPhone could not save the key. Copy the key now."
-                return report.keyHex
-            }
-            BackgroundRingSync.shared.prepare()
-            dlog("pair", "paired \(report.serial) minted=\(report.minted)")
             switch adoption {
-            case .adopted:
-                status = "Paired with \(report.serial). Key saved to this iPhone. ring.key was deleted."
+            case .notSaved:
+                status = fromFile
+                    ? "Paired, but this iPhone could not save the key. ring.key was kept. Unlock this iPhone, then tap Use key file for sync."
+                    : "Paired, but this iPhone could not save the key. Copy the key now."
+                return fromFile ? nil : report.keyHex
             case .savedButNotDeleted:
                 status = "Paired with \(report.serial). Key saved to this iPhone, but ring.key could not be deleted."
-            default:
-                status = "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
+            case .adopted:
+                status = fromFile
+                    ? "Paired with \(report.serial). Key saved to this iPhone. ring.key was deleted."
+                    : "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
             }
+            BackgroundRingSync.shared.prepare()
+            dlog("pair", "paired \(report.serial)")
             return report.keyHex
         } catch {
-            if keyFile != nil {
-                offerKeyFileSync = RingKeyFile.ringMayHoldKey(afterPairingError: "\(error)")
-            }
             dlog("pair", "FAILED: \(error)")
-            status = "pairing failed: \(error)"
+            if RingKeyFile.ringMayHoldKey(afterPairingError: "\(error)") {
+                status = fromFile
+                    ? "Pairing did not finish. Your ring may already hold the key from ring.key. Tap Use key file for sync to check."
+                    : "Pairing did not finish. Your ring may already hold the new key, which is kept on this iPhone. Tap Use pending key for sync to check."
+            } else {
+                status = "pairing failed: \(error)" + (minting ? ". The new key is kept on this iPhone for your next attempt." : "")
+            }
             return nil
         }
     }
 
     /// Install the key from `ring.key` on a factory-reset ring.
-    func pairWithKeyFile(at url: URL = RingKeyFile.url) async -> String? {
-        guard let key = RingKeyFile.read(at: url) else {
+    func pairWithKeyFile() async -> String? {
+        guard let key = RingKeyFile.read(at: RingKeyFile.url) else {
             status = "ring.key is not a valid key"
             return nil
         }
-        return await pair(existingKeyHex: key, keyFile: url)
+        return await pair(existingKeyHex: key)
     }
 
-    /// For a ring that already holds the key in `ring.key`: save it for sync without
-    /// sending a pair command. Returns the key once it is in the Keychain.
-    func useKeyFileForSync(at url: URL = RingKeyFile.url) -> String? {
+    func key(from source: RingKeyFile.Source) -> String? {
+        switch source {
+        case .keyFile: return RingKeyFile.read(at: RingKeyFile.url)
+        case .pendingKey: return KeyLedger.live.pending.load()
+        }
+    }
+
+    /// Recovery for a ring that may already hold a key: save it and sync, without
+    /// sending a pair command. `ring.key` is deleted only if the ring authenticates,
+    /// and a replaced key is put back otherwise. The caller confirms any replacement.
+    func syncUsingKey(from source: RingKeyFile.Source) async -> SyncReport? {
         guard !busy else { return nil }
-        connectionIssue = nil
-        guard let key = RingKeyFile.read(at: url) else {
-            status = "ring.key is not a valid key"
+        let ledger = KeyLedger.live
+        guard let key = key(from: source) else {
+            status = source == .keyFile ? "ring.key is not a valid key" : "There is no pending key."
             return nil
         }
-        let adoption = RingKeyFile.adopt(key, from: url, save: Keychain.saveKey, load: Keychain.loadKey)
-        guard adoption != .notSaved else {
-            status = "This iPhone could not save the key. ring.key was kept."
+        guard ledger.beginTrial(key) else {
+            status = "This iPhone could not save the key. Nothing changed."
             return nil
         }
-        offerKeyFileSync = false
-        BackgroundRingSync.shared.prepare()
-        status = adoption == .adopted
-            ? "Key saved to this iPhone. ring.key was deleted. Tap Connect & sync."
-            : "Key saved to this iPhone, but ring.key could not be deleted. Tap Connect & sync."
-        dlog("pair", "saved the key file's key for sync")
-        return key
+        authenticatedRing = false
+        rejectedKey = false
+        let report = await run(keyHex: key, source: .manual)
+        defer { refreshKeyState() }
+        if authenticatedRing {
+            let fileLeft = source == .keyFile && RingKeyFile.state(at: ledger.keyFile) != .absent
+            let note = source == .pendingKey ? "Your ring accepted the key."
+                : fileLeft ? "Your ring accepted the key, but ring.key could not be deleted."
+                : "Your ring accepted the key. ring.key was deleted."
+            status = "\(status) \(note)"
+            return report
+        }
+        let restored = ledger.endTrial(key, rejected: rejectedKey)
+        let kept = source == .keyFile ? "ring.key was kept." : "The pending key was kept."
+        status = (rejectedKey ? "Your ring did not accept this key. " : "\(status) The key is not confirmed yet. ")
+            + kept + (restored ? " Your previously saved key was restored." : "")
+        if rejectedKey { connectionIssue = nil }
+        return nil
     }
 
     @discardableResult
@@ -813,7 +883,10 @@ final class RingSync: ObservableObject {
             attemptEvents = 0
             liveBatteryAt = Date()
             defer {
-                if s.authenticated() { authenticatedRing = true }
+                if s.authenticated() {
+                    authenticatedRing = true
+                    adopt(key)
+                }
                 if let serial = s.ringSerial(), serial != "unknown" { sessionSerial = serial }
                 if let reading = s.liveBattery() { liveBattery = reading }
             }
@@ -834,8 +907,10 @@ final class RingSync: ObservableObject {
                     // The live read finishes just before the clock is set.
                     if stage == "time" { self?.liveBatteryAt = Date() }
                     if events > 0 { self?.attemptEvents = max(self?.attemptEvents ?? 0, Int(events)) }
-                    if stage == "setup", source == .manual {
-                        self?.saveManualKey(key)
+                    // "setup" follows a successful authentication.
+                    if stage == "setup" {
+                        if source == .manual { self?.saveManualKey(key) }
+                        self?.adopt(key)
                     }
                     if events > 0 {
                         self?.rememberPeripheral(t.connectedPeripheralID)
@@ -876,6 +951,7 @@ final class RingSync: ObservableObject {
                 t.disconnect() // release the (possibly half-dead) link before retrying
                 if background { return nil }
                 if Self.isAuthenticationFailure(error) {
+                    rejectedKey = true
                     if let badID = t.connectedPeripheralID,
                        excludedPeripherals.count < 2,
                        excludedPeripherals.insert(badID).inserted {
