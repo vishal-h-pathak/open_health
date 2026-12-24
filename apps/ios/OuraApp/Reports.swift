@@ -1675,7 +1675,7 @@ struct SleepReport: View {
                          ("Temperature", gaps.temperature)], id: \.0) { label, seconds in
                     LabeledContent(label, value: String(format: "%d min %02d s", seconds / 60, seconds % 60))
                 }
-                Text("Open Oura checks each 30-second interval. The ring can still report sleep stages during a gap.")
+                Text("Oura Seam checks each 30-second interval. The ring can still report sleep stages during a gap.")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(Obs.mono(12)).foregroundStyle(Obs.ink2)

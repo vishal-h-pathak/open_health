@@ -144,6 +144,15 @@ The iPhone app writes only sleep stages, heart rate during sleep, HRV, resting h
 blood oxygen. It does not write workouts, steps, calories or distance. Android keeps its
 earlier export. See [the source rule](SOURCE_RULE.md).
 
+### Ring battery, pairing and reset in this iPhone fork
+
+These are iPhone only.
+
+- The battery log, the charging trend and the low-battery alert.
+- Pairing with a prepared key from `Documents/ring.key`, and recovery from a pairing that did not finish.
+- The in-app factory reset was removed. The iPhone app has no code that sends the reset command.
+- The narrowed Apple Health export described above. Android keeps its earlier export.
+
 ### Sleep and readiness in this iPhone fork
 
 ```mermaid

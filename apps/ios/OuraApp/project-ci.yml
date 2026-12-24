@@ -49,6 +49,7 @@ targets:
       - path: Theme.swift
       - path: BLETransport.swift
       - path: RingSync.swift
+      - path: RingKeyFile.swift
       - path: SyncRingIntent.swift
       - path: BatteryLog.swift
       - path: BatteryMonitor.swift

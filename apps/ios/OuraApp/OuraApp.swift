@@ -216,7 +216,9 @@ struct SyncView: View {
     @State private var showKey = false
     @State private var clockReport: String?
     @State private var confirmReset = false
-    @State private var confirmWipeRing = false
+    @State private var confirmNewKey = false
+    @State private var keyFile = RingKeyFile.state(at: RingKeyFile.url)
+    @State private var replaceFrom: RingKeyFile.Source?
     @State private var showRestorePicker = false
     @State private var restoreNote: String?
     @FocusState private var keyFocused: Bool
@@ -239,7 +241,7 @@ struct SyncView: View {
             guard verdict.lowercased().contains("ok") else {
                 return "That file is not a healthy database (\(verdict)). Nothing changed."
             }
-        } catch { return "That file is not an Open Oura backup. Nothing changed." }
+        } catch { return "That file is not an Oura Seam backup. Nothing changed." }
 
         do {
             try DB.resetWritableStore()
@@ -263,6 +265,7 @@ struct SyncView: View {
                     header
                     if ring.connectionIssue != nil { syncStatus }
                     else { preparation }
+                    keyFileCard
                     if !ring.busy { pairingKey }
                     connection
                     support
@@ -296,20 +299,20 @@ struct SyncView: View {
             } message: {
                 Text("This removes the synced data on this iPhone. Your next sync will download the history still available on your ring.")
             }
-            .alert("Factory-reset \(ring.knownSerial ?? "the ring")?", isPresented: $confirmWipeRing) {
+            .alert("Create a new pairing key?", isPresented: $confirmNewKey) {
                 Button("Cancel", role: .cancel) {}
-                Button("Erase the ring", role: .destructive) {
-                    let serial = ring.knownSerial ?? ""
-                    let current = key
-                    Task {
-                        if await ring.factoryReset(keyHex: current, confirmSerial: serial) {
-                            key = ""
-                            showKey = false
-                        }
-                    }
-                }
+                Button("Create new key") { pairWithoutFile() }
             } message: {
-                Text("Erases the ring's pairing key, its Bluetooth bonds, any events it hasn't sent yet, and your stored body profile. Sync first if you want those events. This cannot be undone — but the ring stays yours: pair it again right here afterwards.")
+                Text("A new key will be created on this iPhone. You must back it up: it cannot be read back from the ring."
+                     + (Keychain.loadKey() == nil ? "" : " It replaces the key saved on this iPhone."))
+            }
+            .alert("Replace the saved key?", isPresented: Binding(get: { replaceFrom != nil },
+                                                                  set: { if !$0 { replaceFrom = nil } }),
+                   presenting: replaceFrom) { source in
+                Button("Cancel", role: .cancel) {}
+                Button("Replace key", role: .destructive) { syncUsingKey(from: source) }
+            } message: { source in
+                Text("This iPhone already holds a different ring key. It will be replaced with \(source == .keyFile ? "the key in ring.key" : "the pending key"). If your ring does not accept the new key, the old one is put back.")
             }
         }
         .tint(Obs.ink)
@@ -324,6 +327,110 @@ struct SyncView: View {
             if restoreNote?.hasPrefix("Restored") == true { onReset() }
         }
         .presentationDragIndicator(.visible)
+        .onAppear {
+            reloadKey()
+            ring.refreshKeyState()
+        }
+        // The Mac can copy ring.key in while this panel is already open.
+        .task {
+            while !Task.isCancelled {
+                refreshKeyFile()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func refreshKeyFile() {
+        keyFile = RingKeyFile.state(at: RingKeyFile.url)
+    }
+
+    private func reloadKey() {
+        key = Keychain.loadKey() ?? ""
+    }
+
+    /// Mint a key, or install the pending one from an unfinished attempt.
+    private func pairWithoutFile() {
+        Task {
+            let paired = await ring.pair()
+            reloadKey()
+            // Kept on screen when the Keychain refused it, so it can be copied.
+            if let paired { key = paired }
+            refreshKeyFile()
+        }
+    }
+
+    private func requestSync(using source: RingKeyFile.Source) {
+        keyFocused = false
+        guard let candidate = ring.key(from: source) else { return refreshKeyFile() }
+        if KeyLedger.live.replacesSavedKey(candidate) { replaceFrom = source }
+        else { syncUsingKey(from: source) }
+    }
+
+    private func syncUsingKey(from source: RingKeyFile.Source) {
+        Task {
+            let report = await ring.syncUsingKey(from: source)
+            reloadKey()
+            refreshKeyFile()
+            if let report { onSynced(report) }
+        }
+    }
+
+    private func recoveryButton(_ title: String, source: RingKeyFile.Source) -> some View {
+        Button { requestSync(using: source) } label: {
+            Text(title)
+                .font(.body.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 50)
+                .foregroundStyle(Obs.ink)
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Obs.rule))
+        }
+        .buttonStyle(.plain)
+        .disabled(ring.busy)
+    }
+
+    @ViewBuilder
+    private var keyFileCard: some View {
+        if keyFile != .absent {
+            VStack(alignment: .leading, spacing: 10) {
+                if keyFile == .invalid {
+                    Label("ring.key is not a valid key", systemImage: "exclamationmark.triangle")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Obs.alert)
+                    Text("It must hold exactly 32 characters: numbers 0–9 and letters A–F. Replace or remove the file.")
+                        .font(.footnote).foregroundStyle(Obs.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Label("Key file found (ring.key)", systemImage: "key")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Obs.ink)
+                    Text("Pairing installs this key on a factory-reset ring. The file is deleted once your ring has accepted the key.")
+                        .font(.footnote).foregroundStyle(Obs.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        keyFocused = false
+                        Task {
+                            _ = await ring.pairWithKeyFile()
+                            reloadKey()
+                            refreshKeyFile()
+                        }
+                    } label: {
+                        Text("Pair with key file")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .foregroundStyle(Obs.paper)
+                            .background(Obs.ink, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ring.busy)
+                    if ring.installAttempted {
+                        Text("Your ring may already hold this key. This saves it and syncs. ring.key is deleted only after your ring accepts it.")
+                            .font(.footnote).foregroundStyle(Obs.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        recoveryButton("Use key file for sync", source: .keyFile)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(Obs.rule.opacity(0.3), in: RoundedRectangle(cornerRadius: 16))
+        }
     }
 
     private var header: some View {
@@ -389,19 +496,33 @@ struct SyncView: View {
                     .foregroundStyle(Obs.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            pairReset
+            // With a key file present, keyFileCard is the only way to pair.
+            if keyFile == .absent { pairReset }
         }
     }
 
     /// Adopt a factory-reset ring without a computer: mint the key on this iPhone.
     private var pairReset: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if ring.hasPendingKey {
+                Text("A key from an unfinished pairing is kept on this iPhone. Your ring may already hold it.")
+                    .font(.footnote).foregroundStyle(Obs.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                recoveryButton("Use pending key for sync", source: .pendingKey)
+            }
             Button {
                 keyFocused = false
-                Task { if let minted = await ring.pair() { key = minted } }
+                refreshKeyFile()
+                switch RingKeyFile.pairAction(file: keyFile, hasSavedKey: Keychain.loadKey() != nil,
+                                              hasPendingKey: ring.hasPendingKey) {
+                case .confirmNewKey: confirmNewKey = true
+                case .installPendingKey: pairWithoutFile()
+                case .installKeyFile, .refuseInvalidFile: break
+                }
             } label: {
-                (Text("No key? ").foregroundStyle(Obs.ink2)
-                 + Text("Pair a factory-reset ring").foregroundStyle(Obs.ink).underline())
+                (Text(ring.hasPendingKey ? "Ring still reset? " : "No key? ").foregroundStyle(Obs.ink2)
+                 + Text(ring.hasPendingKey ? "Pair it with the pending key" : "Pair a factory-reset ring")
+                    .foregroundStyle(Obs.ink).underline())
                     .font(.footnote)
             }
             .buttonStyle(.plain)
@@ -425,13 +546,15 @@ struct SyncView: View {
                         .foregroundStyle(ring.lastReport != nil ? Obs.good : Obs.ink2)
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(ring.busy ? "Sync in progress" : (ring.connectionIssue ?? (ring.lastReport != nil ? "Your ring is up to date" : "Sync status")))
+                    Text(ring.busy ? (ring.pairing ? "Pairing in progress" : "Sync in progress") : (ring.connectionIssue ?? (ring.lastReport != nil ? "Your ring is up to date" : "Sync status")))
                         .font(.subheadline.weight(.semibold)).foregroundStyle(Obs.ink)
                     Text(ring.status)
                         .font(.subheadline).foregroundStyle(Obs.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                     if ring.busy {
-                        Text("Keep the app open. If the connection drops, sync resumes automatically.")
+                        Text(ring.pairing
+                             ? "Keep the app open and the ring on its charger. Pairing does not restart by itself."
+                             : "Keep the app open. If the connection drops, sync resumes automatically.")
                             .font(.footnote).foregroundStyle(Obs.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -448,7 +571,7 @@ struct SyncView: View {
             if ring.connectionIssue == nil { syncStatus }
             if ring.busy {
                 Button { ring.pause() } label: {
-                    Label("Pause sync", systemImage: "pause")
+                    Label(ring.pairing ? "Cancel pairing" : "Pause sync", systemImage: ring.pairing ? "xmark" : "pause")
                         .font(.body.weight(.medium))
                         .frame(maxWidth: .infinity, minHeight: 52)
                         .foregroundStyle(Obs.ink)
@@ -539,13 +662,6 @@ struct SyncView: View {
                 SupportRow(icon: "trash", title: "Reset local sync data",
                            detail: "The next sync fetches it again",
                            tint: Obs.alert, disabled: ring.busy) { confirmReset = true }
-                SupportDivider()
-                SupportRow(icon: "exclamationmark.triangle", title: "Factory-reset the ring",
-                           detail: ring.knownSerial == nil
-                               ? "Available after the first sync"
-                               : "Wipes the ring. Pair it again afterwards",
-                           tint: Obs.alert,
-                           disabled: ring.busy || ring.knownSerial == nil || !validKey) { confirmWipeRing = true }
             }
             .background(Obs.alert.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Obs.alert.opacity(0.18)))
@@ -928,6 +1044,8 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                // Keeps a newly copied key file out of backups.
+                _ = RingKeyFile.state(at: RingKeyFile.url)
                 requestAutomaticSync()
             } else if phase == .background {
                 WorkCoordinator.shared.invalidateAnalysis()
@@ -1104,7 +1222,7 @@ struct RootView: View {
         ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("Open Oura").font(Obs.serif(22)).foregroundStyle(Obs.ink)
+                        Text("Oura Seam").font(Obs.serif(22)).foregroundStyle(Obs.ink)
                         Text("beta").font(Obs.mono(9, .medium)).tracking(1.2).foregroundStyle(Obs.muted)
                         Spacer()
                         Button { showProfile = true } label: {
@@ -1115,7 +1233,15 @@ struct RootView: View {
                     }
 
                     if let err = s.error {
-                        ObsTag("no data"); Text(err).font(Obs.mono(13)).foregroundStyle(Obs.bad)
+                        ObsTag("no data")
+                        if let empty = EmptyState.message(
+                            error: err,
+                            databaseExists: FileManager.default.fileExists(atPath: DB.readPath()),
+                            hasKey: Keychain.loadKey() != nil) {
+                            Text(empty).font(Obs.mono(13)).foregroundStyle(Obs.ink2)
+                        } else {
+                            Text(err).font(Obs.mono(13)).foregroundStyle(Obs.bad)
+                        }
                     } else {
                         // digest headline
                         if let d = s.digest {
@@ -1307,7 +1433,7 @@ struct BuildStamp: View {
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
-        var out = "Open Oura \(short) (\(build)) · \(coreVersion())"
+        var out = "Oura Seam \(short) (\(build)) · \(coreVersion())"
         if let prefix { out = prefix + " · " + out }
         if let signed = Self.signedAt {
             out += " · built \(Self.stampFormat.string(from: signed))"
@@ -1337,6 +1463,7 @@ struct BuildStamp: View {
 struct OuraApp: App {
     init() {
         DiagStore.shared.bootstrap()
+        _ = RingKeyFile.state(at: RingKeyFile.url)
         BackgroundRingSync.shared.register()
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             OpenOuraShortcuts.updateAppShortcutParameters()
