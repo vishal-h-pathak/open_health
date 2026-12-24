@@ -237,9 +237,9 @@ final class BackgroundRingSync: ObservableObject {
             switch self {
             case .locked: return "Unlock your iPhone and try again."
             case .busy: return "A sync is already running. Try again later."
-            case .unpaired: return "Sync your ring in Open Oura before you use this shortcut."
-            case .failed: return "Sync failed. Keep the ring close and try again when Open Oura is idle."
-            case .interrupted: return "Sync stopped. Unlock your iPhone and return to Open Oura to finish."
+            case .unpaired: return "Sync your ring in Oura Seam before you use this shortcut."
+            case .failed: return "Sync failed. Keep the ring close and try again when Oura Seam is idle."
+            case .interrupted: return "Sync stopped. Unlock your iPhone and return to Oura Seam to finish."
             }
         }
     }
