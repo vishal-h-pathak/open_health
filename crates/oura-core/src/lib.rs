@@ -179,6 +179,51 @@ fn raw_events(db_path: &str, name_filter: &str, limit: u32) -> Result<serde_json
     Ok(json!({ "counts": counts, "events": events }))
 }
 
+/// A battery level from the ring's own history (`debug_data.battery_level_changed`).
+#[derive(uniffi::Record)]
+pub struct RecordedBattery {
+    pub unix_s: f64,
+    pub percent: u8,
+    pub voltage_mv: Option<u32>,
+}
+
+/// The newest dated battery readings of ring `serial` in the synced database, newest
+/// first. Much cheaper than `summary_json`; empty when the database is missing or holds
+/// no dated reading from that ring.
+#[uniffi::export]
+pub fn recorded_battery(db_path: String, serial: String) -> Vec<RecordedBattery> {
+    read_recorded_battery(&db_path, &serial).unwrap_or_default()
+}
+
+fn read_recorded_battery(db_path: &str, serial: &str) -> Result<Vec<RecordedBattery>, String> {
+    let conn = rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let clock = oura_summary::ring_time::RingClock::from_events(&clock_rows(&conn)?);
+    // Newest insertions first; a few hundred readings cover well over a week.
+    // Another ring's readings must not be mistaken for this one's.
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, ring_timestamp, decoded_json, captured_unix FROM events \
+             WHERE serial = ?1 AND name IN ('debug_data', 'debug_event') \
+               AND (decoded_json LIKE '%battery_level_changed%' OR decoded_json LIKE '%batt:%') \
+             ORDER BY captured_unix DESC, id DESC LIMIT 500",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([serial], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<(String, i64, String, i64)>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(oura_summary::recent_battery_readings(&clock, &rows, 32)
+        .into_iter()
+        .map(|r| RecordedBattery {
+            unix_s: r.unix_s,
+            percent: r.percent as u8,
+            voltage_mv: r.voltage_mv.and_then(|mv| u32::try_from(mv).ok()),
+        })
+        .collect())
+}
+
 /// `Store::decoded_events` order and shape, with JSON only for the time anchors
 /// (`0x42` time_sync, `0x85` RTC beacon) — the only bodies `RingClock` parses —
 /// plus raw `0x41` (`ring_start`, 14 bytes) rows whose `decoded_json` is NULL.
@@ -263,7 +308,7 @@ fn quick_summary(db_path: &str) -> Result<serde_json::Value, String> {
 // The iOS app does CoreBluetooth; this drives the SAME oura-link OuraClient<T>
 // (auth → app stream → drain → store) over a transport that bridges to Swift, so
 // the device builds its own DB from a real ring — no btleplug, no cloud.
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oura_link::transport::Transport;
@@ -293,6 +338,32 @@ pub struct SyncReport {
     pub events_synced: u32,
     pub inserted: u32,
     pub next_cursor: u32,
+}
+
+/// The ring's answer to a live battery request. Only `percent` is validated; the meaning
+/// of the two charging bytes is not, so they are reported raw.
+#[derive(uniffi::Record, Clone, Copy)]
+pub struct LiveBattery {
+    pub percent: u8,
+    pub charging_progress: u8,
+    pub charging_recommended: u8,
+}
+
+/// Longest a sync waits for the live battery reply. The client's own quiet window
+/// restarts on every inbound frame, so unrelated traffic could otherwise hold it open.
+const LIVE_BATTERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Best effort: a ring that does not answer must not stop the sync.
+async fn read_live_battery<T: Transport>(client: &OuraClient<T>) -> Option<LiveBattery> {
+    let b = tokio::time::timeout(LIVE_BATTERY_TIMEOUT, client.battery())
+        .await
+        .ok()?
+        .ok()?;
+    (b.percent <= 100).then_some(LiveBattery {
+        percent: b.percent,
+        charging_progress: b.charging_progress,
+        charging_recommended: b.charging_recommended,
+    })
 }
 
 /// What a successful [`RingSession::pair`] installed.
@@ -409,6 +480,9 @@ pub struct RingSession {
     stop: watch::Sender<Option<String>>,
     tx: broadcast::Sender<Vec<u8>>,
     writer: Arc<dyn BleWriter>,
+    live_battery: Mutex<Option<LiveBattery>>,
+    authenticated: AtomicBool,
+    ring_serial: Mutex<Option<String>>,
 }
 
 /// Bridges oura-link's `Transport` onto the Swift writer + the inbound frame channel.
@@ -519,7 +593,26 @@ impl RingSession {
             stop,
             tx,
             writer: Arc::from(writer),
+            live_battery: Mutex::new(None),
+            authenticated: AtomicBool::new(false),
+            ring_serial: Mutex::new(None),
         })
+    }
+
+    /// True once the ring accepted our key during `sync`.
+    pub fn authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::Relaxed)
+    }
+
+    /// The serial `sync` stores events under, once it has read it.
+    pub fn ring_serial(&self) -> Option<String> {
+        self.ring_serial.lock().unwrap().clone()
+    }
+
+    /// The battery level read during `sync`, kept even when the sync later fails.
+    /// `None` when authentication never succeeded or the ring did not answer.
+    pub fn live_battery(&self) -> Option<LiveBattery> {
+        *self.live_battery.lock().unwrap()
     }
 
     /// Interrupts even an idle Rust receive; a finished Swift AsyncStream cannot do this.
@@ -719,11 +812,15 @@ impl RingSession {
             .authenticate(&key)
             .await
             .map_err(|e| fail(e.to_string()))?;
+        self.authenticated.store(true, Ordering::Relaxed);
         progress.on_progress("setup".into(), 0, 0);
         client
             .setup_app_stream()
             .await
             .map_err(|e| fail(e.to_string()))?;
+        // After the stream registration, which asks for the faster connection and
+        // stays the first command; before the drain, so a failed drain keeps it.
+        *self.live_battery.lock().unwrap() = read_live_battery(&client).await;
         // Push the phone's clock to the ring so this boot logs a `time_sync` anchor.
         // Without one, a rebooted ring's nights have no bridge to wall-clock time:
         // `time_sync` is the only wall-clock anchor in the event stream, and it is
@@ -737,6 +834,7 @@ impl RingSession {
         // The first history request already sends the same sleep analysis command.
         let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
         let info = client.firmware().await.ok();
+        *self.ring_serial.lock().unwrap() = Some(serial.clone());
 
         // Mutex<Store> keeps the future Send across the drain's awaits (rusqlite's
         // Connection is !Sync), while still writing incrementally (no buffering).
@@ -1103,6 +1201,86 @@ mod raw_event_tests {
         let out = events_json(db.to_str().unwrap().into(), "temp_event".into(), 10);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["events"].as_array().unwrap().len(), 2, "{out}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// A ring that answers a battery request with `reply`, or else only keeps sending
+    /// unrelated frames.
+    struct BatteryRing {
+        tx: broadcast::Sender<Vec<u8>>,
+        reply: Option<Vec<u8>>,
+    }
+    impl BleWriter for BatteryRing {
+        fn write(&self, data: Vec<u8>) {
+            assert_eq!(data, oura_protocol::protocol::req_battery());
+            let (tx, reply) = (self.tx.clone(), self.reply.clone());
+            tokio::spawn(async move {
+                if let Some(reply) = reply {
+                    let _ = tx.send(reply);
+                    return;
+                }
+                for _ in 0..50 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let _ = tx.send(vec![0x1f, 1, 8]);
+                }
+            });
+        }
+    }
+
+    async fn live_battery_from(reply: Option<Vec<u8>>) -> Option<LiveBattery> {
+        let (tx, _) = broadcast::channel(64);
+        let ring = Arc::new(BatteryRing { tx: tx.clone(), reply });
+        read_live_battery(&OuraClient::new(FfiTransport { tx, writer: ring })).await
+    }
+
+    #[tokio::test]
+    async fn live_battery_reports_the_reply_and_discards_impossible_levels() {
+        let got = live_battery_from(Some(vec![0x0d, 3, 57, 1, 0])).await.unwrap();
+        assert_eq!((got.percent, got.charging_progress, got.charging_recommended), (57, 1, 0));
+        assert!(live_battery_from(Some(vec![0x0d, 3, 101, 0, 0])).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn live_battery_gives_up_on_a_chatty_ring_that_ignores_the_request() {
+        let started = std::time::Instant::now();
+        assert!(live_battery_from(None).await.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn recorded_battery_is_dated_and_newest_first() {
+        let dir = std::env::temp_dir().join(format!("oura-core-battery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("oura.db");
+        let _ = std::fs::remove_file(&db);
+        assert!(recorded_battery(db.to_str().unwrap().into(), "S1".into()).is_empty());
+        drop(oura_store::storage::Store::open(db.to_str().unwrap()).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let level = |pct: u8| {
+            format!(r#"{{"kind":"battery_level_changed","battery_pct":{pct},"voltage_mv":3900}}"#)
+        };
+        for (tag, ds, name, json) in [
+            (0x42, 20_000, "time_sync_ind", r#"{"unix_time":1782939604}"#.to_string()),
+            (0x61, 20_000, "debug_data", level(80)),
+            (0x61, 56_000, "debug_data", level(77)),
+        ] {
+            conn.execute(
+                "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+                 VALUES ('S1', ?1, ?2, ?3, X'00', ?4, 1783000000)",
+                rusqlite::params![tag, name, ds, json],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix) \
+             VALUES ('OTHER', 97, 'debug_data', 92000, X'01', ?1, 1783000000)",
+            [level(5)],
+        )
+        .unwrap();
+        let got = recorded_battery(db.to_str().unwrap().into(), "S1".into());
+        assert_eq!(got.iter().map(|r| r.percent).collect::<Vec<_>>(), vec![77, 80]);
+        assert_eq!(got[0].voltage_mv, Some(3900));
+        assert_eq!(got[0].unix_s - got[1].unix_s, 3600.0);
         let _ = std::fs::remove_file(&db);
     }
 

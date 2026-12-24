@@ -17,6 +17,7 @@ pub mod hourly_hr;
 mod readiness;
 pub mod research_export;
 mod ring_alerts;
+pub use ring_alerts::{recent_battery_readings, BatteryReading};
 pub mod ring_time;
 pub mod sleep_score;
 #[cfg(test)]

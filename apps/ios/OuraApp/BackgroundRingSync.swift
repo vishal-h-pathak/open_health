@@ -224,7 +224,9 @@ final class BackgroundRingSync: ObservableObject {
     private func refresh(_ task: BGTask) async -> Bool {
         let ring = RingSync.shared
         guard !ring.busy, let key = Keychain.loadKey() else { return false }
-        guard await ring.run(keyHex: key, source: .background) != nil, !Task.isCancelled else { return false }
+        let trigger: SyncTrigger = task.identifier == Self.overnightIdentifier ? .overnight : .background
+        guard await ring.run(keyHex: key, source: .background, trigger: trigger) != nil,
+              !Task.isCancelled else { return false }
         lastSuccess = ring.lastSuccessfulSyncAt
         UserDefaults.standard.set(lastSuccess, forKey: Self.completed)
         return await exportToHealth { self.activeTask === task }
@@ -262,7 +264,7 @@ final class BackgroundRingSync: ObservableObject {
                 throw UIApplication.shared.isProtectedDataAvailable ? ShortcutError.unpaired : ShortcutError.locked
             }
             // The background transfer accepts only the saved ring and never changes the schedule or pairing key.
-            guard await ring.run(keyHex: key, source: .background) != nil else {
+            guard await ring.run(keyHex: key, source: .background, trigger: .shortcut) != nil else {
                 try Task.checkCancellation()
                 throw ShortcutError.failed
             }

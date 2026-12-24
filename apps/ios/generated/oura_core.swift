@@ -399,6 +399,22 @@ fileprivate class UniffiHandleMap<T> {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
     typealias FfiType = UInt16
     typealias SwiftType = UInt16
@@ -585,6 +601,11 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 public protocol RingSessionProtocol : AnyObject {
     
     /**
+     * True once the ring accepted our key during `sync`.
+     */
+    func authenticated()  -> Bool
+    
+    /**
      * Interrupts even an idle Rust receive; a finished Swift AsyncStream cannot do this.
      */
     func cancel(reason: String) 
@@ -606,6 +627,12 @@ public protocol RingSessionProtocol : AnyObject {
     func factoryReset(keyHex: String, confirmSerial: String) async throws  -> String
     
     /**
+     * The battery level read during `sync`, kept even when the sync later fails.
+     * `None` when authentication never succeeded or the ring did not answer.
+     */
+    func liveBattery()  -> LiveBattery?
+    
+    /**
      * Pair with a **factory-reset** ring: install a 16-byte app-auth key over the
      * already-connected link and verify it authenticates. This is the on-device
      * equivalent of the desktop `oura pair`, so a ring can be adopted from the phone
@@ -624,6 +651,11 @@ public protocol RingSessionProtocol : AnyObject {
      * Swift pushes each inbound BLE notification frame here.
      */
     func pushFrame(data: Data) 
+    
+    /**
+     * The serial `sync` stores events under, once it has read it.
+     */
+    func ringSerial()  -> String?
     
     /**
      * Authenticate, set up the app stream, and drain history events into the DB at
@@ -700,6 +732,16 @@ public convenience init(writer: BleWriter) {
 
     
     /**
+     * True once the ring accepted our key during `sync`.
+     */
+open func authenticated() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_authenticated(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Interrupts even an idle Rust receive; a finished Swift AsyncStream cannot do this.
      */
 open func cancel(reason: String) {try! rustCall() {
@@ -741,6 +783,17 @@ open func factoryReset(keyHex: String, confirmSerial: String)async throws  -> St
 }
     
     /**
+     * The battery level read during `sync`, kept even when the sync later fails.
+     * `None` when authentication never succeeded or the ring did not answer.
+     */
+open func liveBattery() -> LiveBattery? {
+    return try!  FfiConverterOptionTypeLiveBattery.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_live_battery(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Pair with a **factory-reset** ring: install a 16-byte app-auth key over the
      * already-connected link and verify it authenticates. This is the on-device
      * equivalent of the desktop `oura pair`, so a ring can be adopted from the phone
@@ -778,6 +831,16 @@ open func pushFrame(data: Data) {try! rustCall() {
         FfiConverterData.lower(data),$0
     )
 }
+}
+    
+    /**
+     * The serial `sync` stores events under, once it has read it.
+     */
+open func ringSerial() -> String? {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_ring_serial(self.uniffiClonePointer(),$0
+    )
+})
 }
     
     /**
@@ -857,6 +920,84 @@ public func FfiConverterTypeRingSession_lift(_ pointer: UnsafeMutableRawPointer)
 #endif
 public func FfiConverterTypeRingSession_lower(_ value: RingSession) -> UnsafeMutableRawPointer {
     return FfiConverterTypeRingSession.lower(value)
+}
+
+
+/**
+ * The ring's answer to a live battery request. Only `percent` is validated; the meaning
+ * of the two charging bytes is not, so they are reported raw.
+ */
+public struct LiveBattery {
+    public var percent: UInt8
+    public var chargingProgress: UInt8
+    public var chargingRecommended: UInt8
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(percent: UInt8, chargingProgress: UInt8, chargingRecommended: UInt8) {
+        self.percent = percent
+        self.chargingProgress = chargingProgress
+        self.chargingRecommended = chargingRecommended
+    }
+}
+
+
+
+extension LiveBattery: Equatable, Hashable {
+    public static func ==(lhs: LiveBattery, rhs: LiveBattery) -> Bool {
+        if lhs.percent != rhs.percent {
+            return false
+        }
+        if lhs.chargingProgress != rhs.chargingProgress {
+            return false
+        }
+        if lhs.chargingRecommended != rhs.chargingRecommended {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(percent)
+        hasher.combine(chargingProgress)
+        hasher.combine(chargingRecommended)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLiveBattery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LiveBattery {
+        return
+            try LiveBattery(
+                percent: FfiConverterUInt8.read(from: &buf), 
+                chargingProgress: FfiConverterUInt8.read(from: &buf), 
+                chargingRecommended: FfiConverterUInt8.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LiveBattery, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.percent, into: &buf)
+        FfiConverterUInt8.write(value.chargingProgress, into: &buf)
+        FfiConverterUInt8.write(value.chargingRecommended, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveBattery_lift(_ buf: RustBuffer) throws -> LiveBattery {
+    return try FfiConverterTypeLiveBattery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveBattery_lower(_ value: LiveBattery) -> RustBuffer {
+    return FfiConverterTypeLiveBattery.lower(value)
 }
 
 
@@ -946,6 +1087,83 @@ public func FfiConverterTypePairReport_lift(_ buf: RustBuffer) throws -> PairRep
 #endif
 public func FfiConverterTypePairReport_lower(_ value: PairReport) -> RustBuffer {
     return FfiConverterTypePairReport.lower(value)
+}
+
+
+/**
+ * A battery level from the ring's own history (`debug_data.battery_level_changed`).
+ */
+public struct RecordedBattery {
+    public var unixS: Double
+    public var percent: UInt8
+    public var voltageMv: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(unixS: Double, percent: UInt8, voltageMv: UInt32?) {
+        self.unixS = unixS
+        self.percent = percent
+        self.voltageMv = voltageMv
+    }
+}
+
+
+
+extension RecordedBattery: Equatable, Hashable {
+    public static func ==(lhs: RecordedBattery, rhs: RecordedBattery) -> Bool {
+        if lhs.unixS != rhs.unixS {
+            return false
+        }
+        if lhs.percent != rhs.percent {
+            return false
+        }
+        if lhs.voltageMv != rhs.voltageMv {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(unixS)
+        hasher.combine(percent)
+        hasher.combine(voltageMv)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecordedBattery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecordedBattery {
+        return
+            try RecordedBattery(
+                unixS: FfiConverterDouble.read(from: &buf), 
+                percent: FfiConverterUInt8.read(from: &buf), 
+                voltageMv: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecordedBattery, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.unixS, into: &buf)
+        FfiConverterUInt8.write(value.percent, into: &buf)
+        FfiConverterOptionUInt32.write(value.voltageMv, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedBattery_lift(_ buf: RustBuffer) throws -> RecordedBattery {
+    return try FfiConverterTypeRecordedBattery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedBattery_lower(_ value: RecordedBattery) -> RustBuffer {
+    return FfiConverterTypeRecordedBattery.lower(value)
 }
 
 
@@ -1336,6 +1554,30 @@ extension FfiConverterCallbackInterfaceSyncProgressListener : FfiConverter {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -1352,6 +1594,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeLiveBattery: FfiConverterRustBuffer {
+    typealias SwiftType = LiveBattery?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeLiveBattery.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeLiveBattery.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -1402,6 +1668,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRecordedBattery: FfiConverterRustBuffer {
+    typealias SwiftType = [RecordedBattery]
+
+    public static func write(_ value: [RecordedBattery], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRecordedBattery.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RecordedBattery] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RecordedBattery]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRecordedBattery.read(from: &buf))
         }
         return seq
     }
@@ -1570,6 +1861,19 @@ public func quickSummaryJson(dbPath: String) -> String {
 })
 }
 /**
+ * The newest dated battery readings of ring `serial` in the synced database, newest
+ * first. Much cheaper than `summary_json`; empty when the database is missing or holds
+ * no dated reading from that ring.
+ */
+public func recordedBattery(dbPath: String, serial: String) -> [RecordedBattery] {
+    return try!  FfiConverterSequenceTypeRecordedBattery.lift(try! rustCall() {
+    uniffi_oura_core_fn_func_recorded_battery(
+        FfiConverterString.lower(dbPath),
+        FfiConverterString.lower(serial),$0
+    )
+})
+}
+/**
  * Write the research export (raw per-beat / per-window CSVs for
  * `[start_unix, end_unix)`, see `oura_summary::research_export`) as a ZIP into
  * `out_dir` and return its path. Same bytes as the web dashboard and the CLI.
@@ -1649,6 +1953,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_func_quick_summary_json() != 3685) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_func_recorded_battery() != 41351) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_func_research_export() != 56017) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1658,16 +1965,25 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_func_summary_json() != 40477) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_method_ringsession_authenticated() != 21467) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_method_ringsession_cancel() != 11635) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_factory_reset() != 9780) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_method_ringsession_live_battery() != 16029) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_method_ringsession_pair() != 40653) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_push_frame() != 19557) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_ring_serial() != 50902) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_sync() != 10321) {
