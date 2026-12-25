@@ -580,6 +580,8 @@ struct Night {
     raw_end_ds: i64,
     captured_unix: i64,
     manual_bedtime: bool,
+    /// Bedtime the ring declared, or the user set, without gaps between the parts.
+    declared_ds: i64,
     rmssd: Vec<f64>,
     hr: Vec<f64>,
     temp: Vec<f64>,
@@ -640,7 +642,65 @@ struct BedPeriod {
 }
 
 const MIN_SLEEP_DS: i64 = 15 * 60 * 10;
+/// Scored sleep that a period of three hours or more needs to count as sleep.
+/// An absolute time, so neither signal gaps nor a poor night's low efficiency fail it.
+const MIN_MAIN_ASLEEP_DS: f64 = 90.0 * 60.0 * 10.0;
 
+/// The part of a normalized period that the ring itself declared. `raw_start_ds` to
+/// `raw_end_ds` also spans the breaks between merged declarations.
+fn declared_time_ds(
+    bed: &BedPeriod,
+    declared: &[BedPeriod],
+    unix_s_at: impl Fn(i64, i64) -> f64,
+) -> i64 {
+    let mut parts: Vec<(i64, i64)> = declared
+        .iter()
+        .filter(|part| {
+            (unix_s_at(part.start_ds, part.captured_unix)
+                - unix_s_at(part.start_ds, bed.captured_unix))
+            .abs()
+                <= EPOCH_ALIGNMENT_SLACK_S
+        })
+        .map(|part| (part.start_ds.max(bed.raw_start_ds), part.end_ds.min(bed.raw_end_ds)))
+        .filter(|(start, end)| end > start)
+        .collect();
+    parts.sort_unstable();
+    let mut total = 0;
+    let mut covered = i64::MIN;
+    for (start, end) in parts {
+        total += (end - start.max(covered)).max(0);
+        covered = covered.max(end);
+    }
+    total
+}
+
+/// What the staged intervals say about a period, in deciseconds.
+fn staged_time_ds(hypnogram: Option<&Value>, duration_ds: i64) -> (f64, f64) {
+    let Some(stages) = hypnogram
+        .and_then(|h| h["stages"].as_array())
+        .filter(|s| !s.is_empty())
+    else {
+        return (0.0, 0.0);
+    };
+    let step = duration_ds as f64 / stages.len() as f64;
+    let count = |codes: std::ops::RangeInclusive<i64>| {
+        let matching = stages
+            .iter()
+            .filter(|v| v.as_i64().is_some_and(|c| codes.contains(&c)));
+        matching.count() as f64 * step
+    };
+    (count(1..=3), count(1..=4))
+}
+
+/// Main, nap, other or rest.
+///
+/// The ring closes a `bedtime_period` after any still spell, so that event alone is
+/// not sleep. A period is rest if most of it was scored and none of that was sleep:
+/// signal gaps (stage 0) are no evidence of sleep. Main sleep also lasts at least
+/// three hours, and those hours must come from the ring: its own stages, or bedtimes
+/// it declared. Later signals can stretch a short declaration, and the phone's model
+/// can read a quiet desk as light sleep, so together they prove nothing.
+/// iOS repeats this rule in `NightRow` (Models.swift).
 fn sleep_kinds(
     nights: &[Night],
     hypnograms: &std::collections::HashMap<(i64, i64), Value>,
@@ -655,10 +715,12 @@ fn sleep_kinds(
     let mut main = std::collections::BTreeMap::new();
     for (index, night) in nights.iter().enumerate() {
         let duration = night.end_ds - night.start_ds;
-        let all_awake = hypnograms.get(&(night.start_ds, night.captured_unix))
-            .and_then(|h| h["stages"].as_array())
-            .is_some_and(|s| !s.is_empty() && s.iter().all(|v| v.as_i64() == Some(4)));
-        if duration < MIN_SLEEP_DS || all_awake {
+        let hypnogram = hypnograms.get(&(night.start_ds, night.captured_unix));
+        let (asleep, scored) = staged_time_ds(hypnogram, duration);
+        let mostly_scored = scored * 2.0 > duration as f64;
+        let long = duration >= sleep_score::MIN_BASELINE_SLEEP_DS;
+        let too_little_sleep = if long { asleep < MIN_MAIN_ASLEEP_DS } else { asleep == 0.0 };
+        if duration < MIN_SLEEP_DS || (mostly_scored && too_little_sleep) {
             continue;
         }
         let start = unix_s(night.start_ds, night.captured_unix) as i64 + offset;
@@ -666,8 +728,14 @@ fn sleep_kinds(
         let since_open = (start - opening).rem_euclid(86_400);
         let in_daytime = since_open + (end - start) < length;
         kinds[index] = if in_daytime { "nap" } else { "other" };
-        // Prefer a long overnight sleep. Otherwise use the longest sleep of the wake day.
-        let rank = (!in_daytime && duration >= sleep_score::MIN_BASELINE_SLEEP_DS, duration);
+        let ring_staged = hypnogram.is_some_and(|h| h["source"] == "ring");
+        let credible = night.declared_ds >= sleep_score::MIN_BASELINE_SLEEP_DS
+            || (ring_staged && asleep >= MIN_MAIN_ASLEEP_DS);
+        if !long || !credible {
+            continue;
+        }
+        // Prefer an overnight sleep. Otherwise use the longest sleep of the wake day.
+        let rank = (!in_daytime, duration);
         let best = main.entry(end.div_euclid(86_400)).or_insert((rank, index));
         if rank > best.0 {
             *best = (rank, index);
@@ -2347,6 +2415,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         &ring_sleep_state,
         unix_s_at,
     ));
+    let declared_beds = raw_beds.clone();
     let beds = normalize_bed_periods(
         raw_beds,
         &sleep_support,
@@ -2403,6 +2472,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
                 raw_start_ds: bed.raw_start_ds,
                 raw_end_ds: bed.raw_end_ds,
                 captured_unix: bed.captured_unix,
+                declared_ds: declared_time_ds(bed, &declared_beds, unix_s_at),
                 ..Default::default()
             };
             let key_cu = format!("{}:{}", bed.raw_start_ds, bed.captured_unix);
@@ -2418,6 +2488,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
                 nt.start_ds = ov.start_ds;
                 nt.end_ds = ov.end_ds;
                 nt.manual_bedtime = true;
+                nt.declared_ds = ov.end_ds - ov.start_ds;
             }
             if estimate_sleep {
                 nt.coverage = community_sleep::SignalCoverage::new(
@@ -2828,6 +2899,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         });
         night_json["sleep_kind"] = json!(kind);
         night_json["is_nap"] = json!(kind == "nap");
+        night_json["declared_ds"] = json!(nt.declared_ds);
         night_json["stages_5min"] = json!(stages_5min);
         night_json["stages_t0_unix"] = json!(stages_t0_unix);
         if let Some(missing) = nt.coverage.missing_seconds() {
