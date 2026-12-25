@@ -78,6 +78,15 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private var backgroundScanStarted = false
 
 
+    /// Signal strength of the open link, after `requestRSSI`. Read by the phone's radio;
+    /// nothing is sent to the ring's command channel.
+    var onRSSI: ((Int) -> Void)?
+    func requestRSSI() {
+        bleQueue.async { [self] in
+            if !closed, let peripheral, peripheral.state == .connected { peripheral.readRSSI() }
+        }
+    }
+
     private var notifyContinuation: AsyncStream<Data>.Continuation?
     // recreated per connect() so a reconnect gets a fresh, live stream — the previous
     // one is finished on disconnect, and a single lazy stream would stay terminated,
@@ -528,6 +537,11 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         let payload = historyBuffer
         historyBuffer.removeAll(keepingCapacity: true)
         deliver(payload)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard !closed, self.peripheral === peripheral, error == nil else { return }
+        onRSSI?(RSSI.intValue)
     }
 
     /// GATT write-with-response acknowledgement (or error) for the in-flight `write`.

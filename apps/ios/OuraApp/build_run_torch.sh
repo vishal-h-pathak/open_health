@@ -42,7 +42,7 @@ xcrun -sdk iphonesimulator swiftc -O \
     -I "$GEN/headers" \
     "$GEN/oura_core.swift" "$APPDIR/Theme.swift" "$APPDIR/OuraApp.swift" \
     "$APPDIR/Models.swift" "$APPDIR/Core.swift" "$APPDIR/Components.swift" "$APPDIR/Reports.swift" \
-    "$APPDIR/BLETransport.swift" "$APPDIR/RingSync.swift" "$APPDIR/RingKeyFile.swift" "$APPDIR/ProfileSettings.swift" \
+    "$APPDIR/BLETransport.swift" "$APPDIR/RingSync.swift" "$APPDIR/RingKeyFile.swift" "$APPDIR/RingLive.swift" "$APPDIR/RingLiveView.swift" "$APPDIR/ProfileSettings.swift" \
     "$APPDIR/BackgroundRingSync.swift" "$APPDIR/SyncRingIntent.swift" \
     "$APPDIR/BatteryLog.swift" "$APPDIR/BatteryMonitor.swift" \
     "$APPDIR/EventStore.swift" "$APPDIR/ModelCache.swift" "$APPDIR/ModelProgress.swift" \

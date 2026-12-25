@@ -454,11 +454,12 @@ final class RingSync: ObservableObject {
         guard WorkCoordinator.shared.available else { return nil }
         let scheduled = BackgroundRingSync.shared.due
         BackgroundRingSync.shared.prepare()
-        guard !busy, let key = Keychain.loadKey() else { return nil }
+        guard !busy, RingLink.shared.user == nil, let key = Keychain.loadKey() else { return nil }
         let now = Date()
         let resuming = hasIncompleteSync
         guard Self.shouldSync(now: now, lastSuccess: lastSuccessfulSyncAt, lastAttempt: lastAutomaticAttemptAt,
-                              paused: paused, incomplete: resuming, scheduled: scheduled) else { return nil }
+                              paused: paused, incomplete: resuming || PendingRestore().load() != nil,
+                              scheduled: scheduled) else { return nil }
         lastAutomaticAttemptAt = now
         if resuming { status = "Resuming sync…" }
         return await run(keyHex: key, source: resuming ? .resume : .automatic)
@@ -532,9 +533,10 @@ final class RingSync: ObservableObject {
         return out
     }
 
+    static let liveModeActive = "Live mode is using your ring. Stop it, then try again."
     private static let preferredPeripheralKey = "ring.peripheral-uuid"
 
-    private var preferredPeripheralID: UUID? {
+    var preferredPeripheralID: UUID? {
         UserDefaults.standard.string(forKey: Self.preferredPeripheralKey).flatMap(UUID.init(uuidString:))
     }
 
@@ -584,6 +586,7 @@ final class RingSync: ObservableObject {
             return nil
         }
         guard WorkCoordinator.shared.available else { status = "paused — open the app to pair"; return nil }
+        guard RingLink.shared.claim(.sync) else { status = Self.liveModeActive; return nil }
         connectionIssue = nil
         lastReport = nil
         busy = true
@@ -592,6 +595,7 @@ final class RingSync: ObservableObject {
         await WorkGate.shared.acquire()
         IdleTimerLock.acquire("ring-pair")
         defer {
+            RingLink.shared.release(.sync)
             busy = false
             pairing = false
             refreshKeyState()
@@ -656,6 +660,7 @@ final class RingSync: ObservableObject {
             // will not hand it back.
             let adoption = adopt(report.keyHex)
             BatteryMonitor.shared.reset()
+            PendingRestore().clear() // a factory reset cleared the ring's settings
             rememberSerial(report.serial)
             rememberPeripheral(t.connectedPeripheralID)
             switch adoption {
@@ -756,10 +761,17 @@ final class RingSync: ObservableObject {
             return nil
         }
         guard background || WorkCoordinator.shared.available else { status = "Sync paused. Open the app to resume."; return nil }
+        // Skipped, not queued: the next scheduled or foreground sync picks up the same data.
+        guard RingLink.shared.claim(.sync) else {
+            dlog("sync", "skipped: live mode is using the ring")
+            if !background { status = Self.liveModeActive }
+            return nil
+        }
         busy = true
         backgroundRun = background
         paused = false
         defer {
+            RingLink.shared.release(.sync)
             busy = false
             backgroundRun = false
         }
@@ -879,6 +891,7 @@ final class RingSync: ObservableObject {
 
             let s = RingSession(writer: RingWriter(t))
             session = s
+            if let baseline = PendingRestore().load() { s.setPendingRestore(baseline: baseline) }
             runEvents += attemptEvents
             attemptEvents = 0
             liveBatteryAt = Date()
@@ -889,6 +902,7 @@ final class RingSync: ObservableObject {
                 }
                 if let serial = s.ringSerial(), serial != "unknown" { sessionSerial = serial }
                 if let reading = s.liveBattery() { liveBattery = reading }
+                if s.pendingRestored() { PendingRestore().clear() }
             }
             UserDefaults.standard.set(true, forKey: Self.syncIncompleteKey)
             pump?.cancel()

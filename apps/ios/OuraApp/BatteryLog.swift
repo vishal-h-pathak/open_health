@@ -4,6 +4,9 @@ import Foundation
 
 enum SyncTrigger: String {
     case foreground, background, overnight, shortcut
+    // Live mode drains the ring faster. Leave the time between these two rows out of
+    // discharge analysis; a start without a stop means the app was killed.
+    case liveStart = "live_start", liveStop = "live_stop"
 }
 
 enum ChargingState: String {
