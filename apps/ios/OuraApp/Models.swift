@@ -53,6 +53,15 @@ struct SleepSignalGaps: Codable {
     var hasGaps: Bool { beats > 0 || motion > 0 || temperature > 0 }
 }
 
+/// Why the core reached its verdict. See `sleep_evidence.rs`.
+struct SleepEvidence: Codable, Equatable {
+    var reason: String?
+    var declared_ds: Int64?
+    var ring_asleep_ds: Int64?
+    var worn_pct: Double?
+    var off_finger_s: Double?
+}
+
 struct NightRow: Codable, Identifiable {
     var date: String?; var ymd: String?; var start_ds: Int64?; var end_ds: Int64?
     var raw_start_ds: Int64?; var raw_end_ds: Int64?; var bedtime_adjusted: Bool?
@@ -85,8 +94,30 @@ struct NightRow: Codable, Identifiable {
     var is_nap: Bool?
     var isNap: Bool { sleep_kind.map { $0 == "nap" } ?? (is_nap == true) }
     var isOtherSleep: Bool { sleep_kind == "other" }
-    var isRest: Bool { sleep_kind == "rest" }
+    // Versions before the verdict saved short still periods as main sleep.
+    var isRest: Bool {
+        sleep_kind == "rest" || (sleep_kind == "main" && sleep_export == nil && durationS < 3 * 3600)
+    }
     var isSideSleep: Bool { isNap || isOtherSleep || isRest }
+
+    /// The core's verdict for Apple Health: "sleep", "hold" or "remove". It is fixed
+    /// before any model here restages the night, so every export path agrees. Without
+    /// one (an old summary or an old core) nothing is written and nothing is removed.
+    var sleep_export: String? = nil
+    var export_vitals: Bool? = nil
+    var export_recovery: Bool? = nil
+    /// Values that must stay because only the phone's current UTC offset rules them out:
+    /// "vitals", "hrv", "rhr".
+    var export_keep: [String]? = nil
+    var sleep_evidence: SleepEvidence? = nil
+    /// Set when saved stages in Apple Health must not be replaced by this partial record.
+    var stages_withheld: Bool? = nil
+    var isCredibleSleep: Bool { sleep_export == "sleep" && sleep_kind != "rest" }
+    /// Heart rate and blood oxygen may be written.
+    var hasCredibleVitals: Bool { isCredibleSleep && export_vitals == true }
+    /// HRV may be written, and resting heart rate for the main sleep.
+    var hasCredibleRecovery: Bool { hasCredibleVitals && export_recovery == true }
+    var isRuledOutAsSleep: Bool { sleep_export == "remove" }
     var stagingKey: String { "\(start_ds ?? 0):\(start_unix ?? captured_unix ?? 0)" }
     var hypnogram: [Int]? { stages_full ?? stages }
     var analysisStages: [Int] {
@@ -493,7 +524,7 @@ extension Summary {
     // Older summaries have no sleep kind and sometimes no wake date.
     func night(forDay day: String) -> NightRow? {
         let periods = nights.filter { wakeYmd($0) == day }
-        if let main = periods.first(where: { $0.sleep_kind == "main" }) { return main }
+        if let main = periods.first(where: { $0.sleep_kind == "main" && !$0.isRest }) { return main }
         if !periods.isEmpty {
             return periods.filter { !$0.isSideSleep }.max { $0.durationS < $1.durationS }
         }

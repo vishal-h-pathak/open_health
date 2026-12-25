@@ -22,6 +22,8 @@ final class HealthExport: ObservableObject {
     private static let recordingSyncWindow: Double = 14 * 86_400
     /// How far a saved sample may sit from the recording that replaces it.
     private static let wallClockSlack: TimeInterval = 86_400
+    /// Bedtime edges move a little when the clock is corrected.
+    private static let ownTimeSlack: TimeInterval = 600
     /// Tests must never change the Health data of the phone they run on.
     static let storeWritesBlocked = NSClassFromString("XCTestCase") != nil
     /// Marks every sample as ours: "ring", or "ring-estimated" for sleep stages
@@ -327,8 +329,7 @@ final class HealthExport: ObservableObject {
             guard !night.stagingComplete, let recording = Recording(night),
                   let (start, end) = nightInterval(night) else { continue }
             if staged.contains(where: { $0.recording.matches(recording) && isNear($0.stage, start: start, end: end) }) {
-                result.nights[i].stages = nil
-                result.nights[i].stages_full = nil
+                result.nights[i].stages_withheld = true
             }
         }
         return result
@@ -339,7 +340,8 @@ final class HealthExport: ObservableObject {
     /// because the ring clock starts again after a reset. A recording may now be
     /// split into several periods. A sample goes only if the periods it touches
     /// (all of them, if it lies between two) still have data of that kind, or no
-    /// longer qualify for it, so missing inputs never erase history.
+    /// longer qualify for it, so missing inputs never erase history. A period that is
+    /// not sleep loses only what lies inside its own time. A held period loses nothing.
     static func staleSamples(_ existing: [HKObject], wantedIDs: Set<String>, summary: Summary) -> [HKObject] {
         guard summary.error == nil, summary.modelErrors.isEmpty else { return [] }
         let rows = summary.nights.compactMap { night -> (night: NightRow, recording: Recording, start: Date, end: Date)? in
@@ -357,11 +359,33 @@ final class HealthExport: ObservableObject {
             let matches = rows.filter {
                 saved.matches($0.recording) && isNear(sample, start: $0.start, end: $0.end)
             }
-            guard !matches.isEmpty else { return false }
             let touched = matches.filter { sample.startDate <= $0.end && sample.endDate >= $0.start }
-            return (touched.isEmpty ? matches : touched).allSatisfy { match in
+            // The ring clock can restart, so another period may only look like the same
+            // recording. Sleep can replace a sample outside its own time in two cases: a
+            // clock correction moved the recording, which keeps its ring start, or the
+            // sample lies between two parts of a recording that was split.
+            let sleeps = matches.filter { $0.night.isCredibleSleep }
+            let covered = sleeps.reduce(Int64(0)) { $0 + saved.overlap($1.recording) } * 2 >= saved.end - saved.start
+            let corrected = sleeps.contains { $0.recording.start == saved.start }
+            let between = sleeps.contains { $0.end <= sample.startDate } && sleeps.contains { $0.start >= sample.endDate }
+            let judges = touched.isEmpty && covered && (corrected || between) ? sleeps : touched
+            return !judges.isEmpty && judges.allSatisfy { match in
                 let night = match.night
-                if night.isRest { return true }
+                guard night.isCredibleSleep else {
+                    return night.isRuledOutAsSleep
+                        && sample.startDate >= match.start.addingTimeInterval(-ownTimeSlack)
+                        && sample.endDate <= match.end.addingTimeInterval(ownTimeSlack)
+                }
+                let kept = Set(night.export_keep ?? [])
+                if id.hasPrefix(syncPrefix + "rhr.") {
+                    if night.isSideSleep || !night.hasCredibleRecovery { return !kept.contains("rhr") }
+                } else if sample is HKQuantitySample {
+                    let isHRV = id.hasPrefix(syncPrefix + "hrv.")
+                    // The user vouched for this period, so what it already has stays.
+                    if !(isHRV ? night.hasCredibleRecovery : night.hasCredibleVitals) {
+                        return !night.isBedtimeManual && !kept.contains(isHRV ? "hrv" : "vitals")
+                    }
+                }
                 if let stage = sample as? HKCategorySample {
                     // Wait for the replacement in-bed sample, and for complete
                     // staging before dropping stages.
@@ -371,7 +395,7 @@ final class HealthExport: ObservableObject {
                 }
                 if id.hasPrefix(syncPrefix + "hr.") { return !(night.series_t?.hr.isEmpty ?? true) }
                 if id.hasPrefix(syncPrefix + "hrv.") { return night.hrv_ms != nil }
-                if id.hasPrefix(syncPrefix + "rhr.") { return night.isSideSleep || night.rhr != nil }
+                if id.hasPrefix(syncPrefix + "rhr.") { return night.rhr != nil }
                 if id.hasPrefix(syncPrefix + "spo2.") { return !(night.spo2_packets ?? []).isEmpty }
                 return false
             }
@@ -445,6 +469,10 @@ final class HealthExport: ObservableObject {
         let bounds = "\(night.start_unix ?? 0):\(night.end_unix ?? 0):\(night.stages_t0_unix ?? 0):\(night.isRest):\(night.isSideSleep)"
         digest.update(data: Data(bounds.utf8))
         digest.update(data: Data((night.staging_source ?? "").utf8))
+        let evidence = night.sleep_evidence
+        let verdict = "\(night.sleep_export ?? ""):\(night.isCredibleSleep):\(night.hasCredibleVitals)"
+            + ":\(night.hasCredibleRecovery):\(evidence?.declared_ds ?? 0):\(evidence?.ring_asleep_ds ?? 0)"
+        digest.update(data: Data(verdict.utf8))
         digest.update(data: Data((Recording(night)?.text ?? "").utf8))
         for point in night.series_t?.hr ?? [] {
             digest.update(data: Data("|\(point)".utf8))
@@ -460,7 +488,8 @@ final class HealthExport: ObservableObject {
     static func fingerprint(_ s: Summary) -> String {
         // Force one reconciliation after upgrading from the mislabeled SDNN
         // writer, and another when the OS first supports the proper RMSSD type.
-        var parts = ["hrv-rmssd-v1:\(ringHRVType?.identifier ?? "unavailable")"]
+        // The last entry does the same for samples from before the credible sleep rule.
+        var parts = ["hrv-rmssd-v1:\(ringHRVType?.identifier ?? "unavailable")", "credible-sleep-v2"]
         parts.append(contentsOf: s.nights.map(nightFingerprint))
         return parts.joined(separator: "|")
     }
@@ -489,8 +518,7 @@ final class HealthExport: ObservableObject {
         // A locked phone cannot compare earlier intervals. Reconcile them after unlock.
         if hadSleepAccess {
             for i in changes.nights.indices where staged.contains(Int64(recordingID(changes.nights[i])) ?? 0) {
-                changes.nights[i].stages = nil
-                changes.nights[i].stages_full = nil
+                changes.nights[i].stages_withheld = true
             }
         }
         return changes
@@ -501,7 +529,7 @@ final class HealthExport: ObservableObject {
         let device = ringDevice(firmware: s.device?.firmware)
         for night in s.nights { out.append(contentsOf: sleepSamples(night, device: device, canShare: types.contains)) }
         if let type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation), types.contains(type) {
-            for night in s.nights where !night.isRest {
+            for night in s.nights where night.hasCredibleVitals {
                 for packet in night.spo2_packets ?? [] {
                     guard packet.unix.isFinite, packet.unix > 0, (70...100).contains(packet.percent) else { continue }
                     let date = Date(timeIntervalSince1970: packet.unix)
@@ -563,6 +591,10 @@ final class HealthExport: ObservableObject {
 
         var text: String { "\(start).\(end).\(captured)" }
 
+        func overlap(_ other: Recording) -> Int64 {
+            max(0, min(end, other.end) - max(start, other.start))
+        }
+
         func matches(_ other: Recording) -> Bool {
             start <= other.end && other.start <= end
                 && abs(Double(captured) - Double(other.captured)) <= HealthExport.recordingSyncWindow
@@ -578,9 +610,9 @@ final class HealthExport: ObservableObject {
         sample.metadata?[originKey] as? String
     }
 
-    /// Main sleep, other sleep and naps. Rest is not recorded sleep.
+    /// Main sleep, other sleep and naps with enough evidence. Rest is not recorded sleep.
     static func recordedSleepPeriods(_ nights: [NightRow]) -> [DateInterval] {
-        nights.filter { !$0.isRest }.compactMap { night in
+        nights.filter(\.isCredibleSleep).compactMap { night in
             nightInterval(night).map { DateInterval(start: $0.0, end: $0.1) }
         }
     }
@@ -596,7 +628,7 @@ final class HealthExport: ObservableObject {
 
     private static func sleepSamples(_ night: NightRow, device: HKDevice,
                                      canShare: (HKSampleType) -> Bool) -> [HKObject] {
-        guard !night.isRest, let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
+        guard night.isCredibleSleep, let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
               canShare(type),
               let (start, end) = Self.nightInterval(night) else { return [] }
         var out: [HKObject] = []
@@ -610,7 +642,7 @@ final class HealthExport: ObservableObject {
         out.append(HKCategorySample(type: type, value: HKCategoryValueSleepAnalysis.inBed.rawValue,
                                     start: start, end: end, device: device,
                                     metadata: sleepMetadata("sleep.inbed.\(key)")))
-        guard let stages = night.hypnogram, stages.count > 1 else { return out }
+        guard night.stages_withheld != true, let stages = night.hypnogram, stages.count > 1 else { return out }
         let grid = night.stageGrid(duration: end.timeIntervalSince(start))
         let origin = start.addingTimeInterval(grid.offset)
         let epoch = grid.step
@@ -642,16 +674,16 @@ final class HealthExport: ObservableObject {
     static func heartSamples(_ night: NightRow, device: HKDevice = ringDevice(firmware: nil),
                              canShare: (HKSampleType) -> Bool) -> [HKObject] {
         var out: [HKObject] = []
-        guard !night.isRest, let (start, end) = Self.nightInterval(night) else { return out }
+        guard night.hasCredibleVitals, let (start, end) = Self.nightInterval(night) else { return out }
         let key = recordingID(night)
-        if let type = ringHRVType,
+        if night.hasCredibleRecovery, let type = ringHRVType,
            canShare(type), let hrv = night.hrv_ms, hrv.isFinite, hrv > 0 {
             let q = HKQuantity(unit: .secondUnit(with: .milli), doubleValue: hrv)
             out.append(HKQuantitySample(type: type, quantity: q, start: end, end: end,
                                         device: device, metadata: meta("hrv.rmssd.\(key)", night: night)))
         }
         // Main sleep only, so a nap cannot skew the day's resting heart rate.
-        if !night.isSideSleep, let type = HKObjectType.quantityType(forIdentifier: .restingHeartRate),
+        if night.hasCredibleRecovery, !night.isSideSleep, let type = HKObjectType.quantityType(forIdentifier: .restingHeartRate),
            canShare(type), let rhr = night.rhr, rhr > 0 {
             let q = HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: rhr)
             out.append(HKQuantitySample(type: type, quantity: q, start: end, end: end,

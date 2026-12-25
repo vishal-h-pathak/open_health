@@ -144,6 +144,10 @@ The iPhone app writes only sleep stages, heart rate during sleep, HRV, resting h
 blood oxygen. It does not write workouts, steps, calories or distance. Android keeps its
 earlier export. See [the source rule](SOURCE_RULE.md).
 
+The verdict comes from `sleep_evidence.rs` in `oura-summary` as `sleep_kind`, `sleep_export`,
+`export_vitals`, `export_recovery` and `export_keep`. Without a verdict the iPhone app writes nothing and removes nothing.
+The web and Android apps do not read these fields yet. They still show the longest period of a day as its sleep.
+
 ### Ring battery, pairing and reset in this iPhone fork
 
 These are iPhone only.
@@ -337,8 +341,10 @@ lives in **three places that must stay in sync**:
 The ring can close a raw `bedtime_period` during a brief awakening even though sleep
 continues. `oura-summary::normalize_bed_periods` repairs the model boundary in two stages:
 
-- explicit sleep-only ACM, temperature, and SpO₂ packets can extend a raw end by up to
-  three hours;
+- explicit sleep-only ACM, temperature, and SpO₂ packets extend a raw end while
+  the pulse goes on: by up to three hours, or for a bedtime under three hours up to the next
+  bedtime. No period grows past nine hours. The local clock plays no part, so the bounds are the
+  same at every UTC offset;
 - when a long sleep already has at least 30 minutes of that explicit premature-end
   evidence, continuous accepted HR/IBI bursts may carry the candidate window farther.
 

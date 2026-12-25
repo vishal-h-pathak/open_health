@@ -13,6 +13,7 @@
 //! `docs/clients.md`.
 
 mod community_sleep;
+mod sleep_evidence;
 pub mod hourly_hr;
 mod readiness;
 pub mod research_export;
@@ -580,6 +581,12 @@ struct Night {
     raw_end_ds: i64,
     captured_unix: i64,
     manual_bedtime: bool,
+    /// Bedtime the ring declared, or the user set, without gaps between the parts.
+    declared_ds: i64,
+    /// Sleep the ring itself recorded, whatever model stages the period later.
+    ring_asleep_ds: i64,
+    wear: sleep_evidence::WearEvidence,
+    ring_states: Vec<(i64, i64)>,
     rmssd: Vec<f64>,
     hr: Vec<f64>,
     temp: Vec<f64>,
@@ -641,42 +648,32 @@ struct BedPeriod {
 
 const MIN_SLEEP_DS: i64 = 15 * 60 * 10;
 
-fn sleep_kinds(
-    nights: &[Night],
-    hypnograms: &std::collections::HashMap<(i64, i64), Value>,
-    unix_s: impl Fn(i64, i64) -> f64,
-    tz: f64,
-    daytime: (f64, f64),
-) -> Vec<&'static str> {
-    let offset = offset_seconds(tz);
-    let opening = (daytime.0 * 3600.0).round() as i64;
-    let length = ((daytime.1 * 3600.0).round() as i64 - opening).rem_euclid(86_400);
-    let mut kinds = vec!["rest"; nights.len()];
-    let mut main = std::collections::BTreeMap::new();
-    for (index, night) in nights.iter().enumerate() {
-        let duration = night.end_ds - night.start_ds;
-        let all_awake = hypnograms.get(&(night.start_ds, night.captured_unix))
-            .and_then(|h| h["stages"].as_array())
-            .is_some_and(|s| !s.is_empty() && s.iter().all(|v| v.as_i64() == Some(4)));
-        if duration < MIN_SLEEP_DS || all_awake {
-            continue;
-        }
-        let start = unix_s(night.start_ds, night.captured_unix) as i64 + offset;
-        let end = unix_s(night.end_ds, night.captured_unix) as i64 + offset;
-        let since_open = (start - opening).rem_euclid(86_400);
-        let in_daytime = since_open + (end - start) < length;
-        kinds[index] = if in_daytime { "nap" } else { "other" };
-        // Prefer a long overnight sleep. Otherwise use the longest sleep of the wake day.
-        let rank = (!in_daytime && duration >= sleep_score::MIN_BASELINE_SLEEP_DS, duration);
-        let best = main.entry(end.div_euclid(86_400)).or_insert((rank, index));
-        if rank > best.0 {
-            *best = (rank, index);
-        }
+/// The part of a normalized period that the ring itself declared. `raw_start_ds` to
+/// `raw_end_ds` also spans the breaks between merged declarations.
+fn declared_time_ds(
+    bed: &BedPeriod,
+    declared: &[BedPeriod],
+    unix_s_at: impl Fn(i64, i64) -> f64,
+) -> i64 {
+    let mut parts: Vec<(i64, i64)> = declared
+        .iter()
+        .filter(|part| {
+            (unix_s_at(part.start_ds, part.captured_unix)
+                - unix_s_at(part.start_ds, bed.captured_unix))
+            .abs()
+                <= EPOCH_ALIGNMENT_SLACK_S
+        })
+        .map(|part| (part.start_ds.max(bed.raw_start_ds), part.end_ds.min(bed.raw_end_ds)))
+        .filter(|(start, end)| end > start)
+        .collect();
+    parts.sort_unstable();
+    let mut total = 0;
+    let mut covered = i64::MIN;
+    for (start, end) in parts {
+        total += (end - start.max(covered)).max(0);
+        covered = covered.max(end);
     }
-    for (_, index) in main.into_values() {
-        kinds[index] = "main";
-    }
-    kinds
+    total
 }
 
 const MAX_BED_BREAK_DS: i64 = 60 * 60 * 10;
@@ -1617,12 +1614,15 @@ fn asleep_span(sleep_state: &[(i64, i64)], from_ds: i64, to_ds: i64) -> Option<(
     (last > first).then(|| (window[first].0, window[last].0))
 }
 
+/// `stretch_limit` gives the latest end, on the ring clock, that sleep signals may give
+/// a period: see [`sleep_evidence::stretch_limit_s`].
 fn normalize_bed_periods(
     mut periods: Vec<BedPeriod>,
     sleep_support: &[(i64, i64)],
     pulse_support: &[(i64, i64, usize)],
     sleep_state: &[(i64, i64)],
     unix_s_at: impl Fn(i64, i64) -> f64 + Copy,
+    stretch_limit: impl Fn(&BedPeriod) -> i64,
 ) -> Vec<BedPeriod> {
     periods.sort_by(|a, b| {
         unix_s_at(a.start_ds, a.captured_unix).total_cmp(&unix_s_at(b.start_ds, b.captured_unix))
@@ -1653,8 +1653,8 @@ fn normalize_bed_periods(
             if same_epoch
                 && raw_gap_ds <= MAX_BED_BREAK_DS
                 && wall_gap_s <= MAX_BED_BREAK_DS as f64 / 10.0
-                && raw_gap_ds >= -MAX_SLEEP_SIGNAL_EXTENSION_DS
-                && wall_gap_s >= -(MAX_SLEEP_SIGNAL_EXTENSION_DS as f64 / 10.0)
+                // A long stretch is a guess. The next bedtime must not inherit it.
+                && previous.end_ds - previous.raw_end_ds <= MAX_SLEEP_SIGNAL_EXTENSION_DS
                 && !awake_throughout(previous.end_ds, period.start_ds)
             {
                 previous.end_ds = previous.end_ds.max(period.end_ds);
@@ -1686,6 +1686,7 @@ fn normalize_bed_periods(
         }
         let original_end = period.end_ds;
         let end_unix = unix_s_at(original_end, period.captured_unix);
+        let limit = stretch_limit(period);
         let wall = staged_starts
             .iter()
             .copied()
@@ -1695,7 +1696,7 @@ fn normalize_bed_periods(
         let mut continuation: Vec<i64> = Vec::new();
         for &(support_ds, support_captured) in sleep_support {
             let raw_delta_ds = support_ds - original_end;
-            if !(0..=MAX_SLEEP_SIGNAL_EXTENSION_DS).contains(&raw_delta_ds) || support_ds > wall {
+            if raw_delta_ds < 0 || support_ds > limit.min(wall) {
                 continue;
             }
             // A nocturnal event only means the ring was measuring. Where the ring also
@@ -1712,9 +1713,7 @@ fn normalize_bed_periods(
             let wall_delta_s = unix_s_at(support_ds, support_captured) - end_unix;
             let same_epoch =
                 (wall_delta_s - raw_delta_ds as f64 / 10.0).abs() <= EPOCH_ALIGNMENT_SLACK_S;
-            if same_epoch
-                && (0.0..=MAX_SLEEP_SIGNAL_EXTENSION_DS as f64 / 10.0).contains(&wall_delta_s)
-            {
+            if same_epoch && wall_delta_s >= 0.0 {
                 continuation.push(support_ds);
             }
         }
@@ -1739,7 +1738,8 @@ fn normalize_bed_periods(
                 period.captured_unix,
                 pulse_support,
                 unix_s_at,
-            );
+            )
+            .min(limit);
         }
     }
     merge_adjacent(periods)
@@ -2226,6 +2226,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
     };
     let anchor_unix = clock.latest_unix();
     let mut raw_beds: Vec<BedPeriod> = Vec::new();
+    let mut wear_log = sleep_evidence::WearLog::default();
     let mut sleep_support: Vec<(i64, i64)> = Vec::new();
     let mut ring_hypnogram_pages: Vec<(i64, i64, i64, Vec<i64>)> = Vec::new();
     // (ds, sleep_state) straight from the ring: its own asleep/awake call per window.
@@ -2246,6 +2247,9 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         }
         if !dated && n != "bedtime_period" {
             continue;
+        }
+        if dated {
+            wear_log.record(packet_time.unix, *tag, jstr);
         }
         if n == "bedtime_period" {
             if let Ok(v) = serde_json::from_str::<Value>(jstr) {
@@ -2340,6 +2344,9 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         }
     }
     let ring_sleeps = ring_sleep_runs(&ring_hypnogram_pages);
+    // Bedtimes derived from sleep signals are not declarations. The ring's own
+    // asleep calls inside them count through `ring_asleep_ds`.
+    let mut declared_beds = raw_beds.clone();
     raw_beds.extend(beds_from_sleep_signal(
         &raw_beds,
         &ring_sleeps,
@@ -2347,12 +2354,23 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         &ring_sleep_state,
         unix_s_at,
     ));
+    declared_beds.extend(raw_beds.iter().filter(|bed| bed.staged));
     let beds = normalize_bed_periods(
         raw_beds,
         &sleep_support,
         &pulse_support,
         &ring_sleep_state,
         unix_s_at,
+        |bed| {
+            let end = unix_s_at(bed.end_ds, bed.captured_unix);
+            let next = declared_beds
+                .iter()
+                .map(|other| unix_s_at(other.start_ds, other.captured_unix) - end)
+                .filter(|gap| *gap > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            let stretch_s = sleep_evidence::stretch_limit_s((bed.end_ds - bed.start_ds) as f64 / 10.0, next);
+            bed.end_ds + ((wear_log.worn_until(end, end + stretch_s) - end) * 10.0) as i64
+        },
     );
     // A night whose boot clock is untrustworthy cannot be placed on the calendar.
     // Record the specific clock reason (`missing_anchor`, `accelerated_counter`, or
@@ -2403,6 +2421,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
                 raw_start_ds: bed.raw_start_ds,
                 raw_end_ds: bed.raw_end_ds,
                 captured_unix: bed.captured_unix,
+                declared_ds: declared_time_ds(bed, &declared_beds, unix_s_at),
                 ..Default::default()
             };
             let key_cu = format!("{}:{}", bed.raw_start_ds, bed.captured_unix);
@@ -2418,6 +2437,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
                 nt.start_ds = ov.start_ds;
                 nt.end_ds = ov.end_ds;
                 nt.manual_bedtime = true;
+                nt.declared_ds = ov.end_ds - ov.start_ds;
             }
             if estimate_sleep {
                 nt.coverage = community_sleep::SignalCoverage::new(
@@ -2480,6 +2500,9 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             "sleep_period_information_2" => {
                 // The ring's own per-window sleep sample. Breathing while awake is
                 // faster and more variable, so only sleep windows count.
+                if let Some(state) = v["sleep_state"].as_i64() {
+                    nights[idx].ring_states.push((*ds, state));
+                }
                 if v["sleep_state"].as_i64() == Some(1) {
                     if let Some(breath) = v["breath"].as_f64() {
                         if (4.0..=40.0).contains(&breath) {
@@ -2543,6 +2566,24 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         }
     }
 
+    // The ring's evidence, fixed before any model can restage a period.
+    wear_log.sort();
+    let ring_staged = ring_hypnograms(&ring_sleeps, &nights, unix_s_at);
+    for nt in &mut nights {
+        let at = |ds| unix_s_at(ds, nt.captured_unix);
+        let period = (at(nt.start_ds), at(nt.end_ds));
+        let declared = if nt.manual_bedtime { period } else { (at(nt.raw_start_ds), at(nt.raw_end_ds)) };
+        let temps: Vec<(f64, f64)> = nt.temp_t.iter().map(|&(ds, c)| (at(ds), c)).collect();
+        nt.wear = wear_log.evidence(period, declared, &temps);
+        let staged = ring_staged
+            .iter()
+            .find(|(key, _)| *key == (nt.start_ds, nt.captured_unix))
+            .and_then(|(_, h)| h["stages"].as_array())
+            .map_or(0, |s| s.iter().filter(|v| matches!(v.as_i64(), Some(1..=3))).count() as i64);
+        let states = sleep_evidence::state_asleep_ds(&mut nt.ring_states);
+        nt.ring_asleep_ds = states.max(staged * (RING_STAGE_EPOCH_S * 10.0) as i64);
+    }
+
     // the model seam — sleep / cva / activity (Python subprocess or on-device .ptl)
     let sleep_ranges: Vec<[i64; 3]> = nights
         .iter()
@@ -2580,7 +2621,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         .unwrap_or_default();
     // The ring scores its own hypnogram; use it for any night the model runner did not
     // cover — which, in a model-free build, is every night.
-    for (start_ds, hypnogram) in ring_hypnograms(&ring_sleeps, &nights, unix_s_at) {
+    for (start_ds, hypnogram) in ring_staged {
         hyps.entry(start_ds).or_insert(hypnogram);
     }
     if estimate_sleep {
@@ -2609,7 +2650,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             .collect()
     };
 
-    let kinds = sleep_kinds(&nights, &hyps, unix_s_at, tz, daytime);
+    let verdicts = sleep_evidence::judge(&nights, &hyps, unix_s_at, tz, daytime);
     let mut nights_json = Vec::new();
     let mut asleep_by_day: std::collections::BTreeMap<i64, i32> = Default::default();
     let mut incomplete_sleep_days = std::collections::BTreeSet::new();
@@ -2623,7 +2664,8 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
     // self-inclusion or future-data leakage.
     let mut prior_main_rhr: Vec<(f64, f64)> = Vec::new();
     let mut prior_main_hrv: Vec<(f64, f64)> = Vec::new();
-    for (nt, &kind) in nights.iter().zip(&kinds) {
+    for (nt, verdict) in nights.iter().zip(&verdicts) {
+        let kind = verdict.kind;
         let hyp = hyps.get(&(nt.start_ds, nt.captured_unix));
         let raw_stages: Vec<i64> = hyp
             .and_then(|h| h["stages"].as_array())
@@ -2700,10 +2742,14 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             ]),
             _ => None,
         };
-        if kind != "rest" && !complete_staging {
+        // Short estimates do not count toward the day. A held night leaves it unknown.
+        let slept = verdict.export == sleep_evidence::Export::Sleep;
+        let held_night = verdict.export == sleep_evidence::Export::Hold
+            && nt.end_ds - nt.start_ds >= sleep_score::MIN_BASELINE_SLEEP_DS;
+        if (slept && !complete_staging) || held_night {
             incomplete_sleep_days.insert((end_unix as i64 + offset_seconds(tz)).div_euclid(86_400));
         }
-        if kind != "rest" && asleep_s > 0 {
+        if slept && asleep_s > 0 {
             let wake_day = (end_unix as i64 + offset_seconds(tz)).div_euclid(86_400);
             *asleep_by_day.entry(wake_day).or_default() += asleep_s;
         }
@@ -2715,8 +2761,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         let night_rhr = raw_lowest_hr.map(|x| x.round());
         let night_hrv = raw_mean_hrv.map(|x| x.round());
         let night_breath = median_of(&nt.breath);
-        let is_main_sleep = kind == "main"
-            && (nt.end_ds - nt.start_ds) >= sleep_score::MIN_BASELINE_SLEEP_DS;
+        let is_main_sleep = kind == "main";
         let rhr_baseline = if is_main_sleep {
             let priors: Vec<f64> = prior_main_rhr
                 .iter()
@@ -2753,7 +2798,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             "wake_ymd": wake_ymd,
             "start_unix": start_unix.round() as i64,
             "end_unix": end_unix.round() as i64,
-            "clock_source": clock.resolve(nt.end_ds, nt.captured_unix).source.label(),
+            "stretch_source": clock.resolve(nt.end_ds, nt.captured_unix).source.label(),
             "start_ds": nt.start_ds, // exact bedtime key for on-device model injection
             "end_ds": nt.end_ds,
             // Android's interim schema likewise preserves bedtime_start/end_original
@@ -2828,6 +2873,18 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         });
         night_json["sleep_kind"] = json!(kind);
         night_json["is_nap"] = json!(kind == "nap");
+        night_json["sleep_export"] = json!(verdict.export.label());
+        night_json["export_vitals"] = json!(verdict.vitals);
+        night_json["export_recovery"] = json!(verdict.recovery);
+        // What the period may keep because it could have it at another UTC offset.
+        night_json["export_keep"] = json!(verdict.keep.labels());
+        night_json["sleep_evidence"] = json!({
+            "reason": verdict.reason,
+            "declared_ds": nt.declared_ds,
+            "ring_asleep_ds": nt.ring_asleep_ds,
+            "worn_pct": (nt.wear.share * 100.0).round(),
+            "off_finger_s": nt.wear.off_s.round(),
+        });
         night_json["stages_5min"] = json!(stages_5min);
         night_json["stages_t0_unix"] = json!(stages_t0_unix);
         if let Some(missing) = nt.coverage.missing_seconds() {
@@ -2995,8 +3052,8 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         .collect::<serde_json::Map<_, _>>()
         .into();
 
-    let main_nights = nights.iter().zip(&kinds)
-        .filter_map(|(night, &kind)| (kind == "main").then_some(night));
+    let main_nights = nights.iter().zip(&verdicts)
+        .filter_map(|(night, verdict)| (verdict.kind == "main").then_some(night));
     let hrv_by_night: Vec<Option<f64>> = main_nights.clone().map(|n| mean(&n.rmssd)).collect();
     let rhr_by_night: Vec<Option<f64>> = main_nights
         .map(|n| n.hr.iter().cloned().reduce(f64::min))
@@ -3627,7 +3684,7 @@ mod tests {
             bed(0, 5 * 3600 * 10),
             bed(5 * 3600 * 10 + 7 * 60 * 10, 7 * 3600 * 10),
         ];
-        let got = normalize_bed_periods(periods, &[], &[], &[], |ds, _| ds as f64 / 10.0);
+        let got = normalize_bed_periods(periods, &[], &[], &[], |ds, _| ds as f64 / 10.0, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got, vec![bed(0, 7 * 3600 * 10)]);
     }
 
@@ -3642,7 +3699,7 @@ mod tests {
             .collect();
         let got = normalize_bed_periods(vec![bed(0, bed_end)], &support, &[], &[], |ds, _| {
             ds as f64 / 10.0
-        });
+        }, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].end_ds, support_end);
         assert_eq!(got[0].raw_end_ds, bed_end);
@@ -3663,7 +3720,7 @@ mod tests {
         support.extend((0..20).map(|i| (end + (150 + i) * minute, 1)));
         let got = normalize_bed_periods(vec![bed(0, end)], &support, &[], &[], |ds, _| {
             ds as f64 / 10.0
-        });
+        }, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got.len(), 1);
         assert_eq!(
             got[0].end_ds,
@@ -3698,8 +3755,7 @@ mod tests {
             &support,
             &pulses,
             &[],
-            |ds, _| ds as f64 / 10.0,
-        );
+            |ds, _| ds as f64 / 10.0, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got[0].end_ds, 146 * minute + 10 * 10);
         assert_eq!(got[0].raw_end_ds, raw_end);
     }
@@ -3712,8 +3768,7 @@ mod tests {
             &[],
             &[(10 * minute, 1, 4)],
             &[],
-            |ds, _| ds as f64 / 10.0,
-        );
+            |ds, _| ds as f64 / 10.0, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got[0].end_ds, 0);
     }
 
@@ -3726,8 +3781,7 @@ mod tests {
             &[(5 * minute, 1)],
             &pulses,
             &[],
-            |ds, _| ds as f64 / 10.0,
-        );
+            |ds, _| ds as f64 / 10.0, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got[0].end_ds, 5 * minute);
     }
 
@@ -3740,8 +3794,7 @@ mod tests {
             &[(20 * minute, 1)],
             &pulses,
             &[],
-            |ds, _| ds as f64 / 10.0,
-        );
+            |ds, _| ds as f64 / 10.0, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got[0].end_ds, 20 * minute);
     }
 
@@ -3752,14 +3805,14 @@ mod tests {
         let got =
             normalize_bed_periods(vec![bed(-6 * 3600 * 10, 0)], &[], &pulses, &[], |ds, _| {
                 ds as f64 / 10.0
-            });
+            }, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got[0].end_ds, 0);
     }
 
     #[test]
     fn daytime_gap_remains_a_separate_sleep() {
         let periods = vec![bed(0, 30 * 60 * 10), bed(4 * 3600 * 10, 11 * 3600 * 10)];
-        let got = normalize_bed_periods(periods.clone(), &[], &[], &[], |ds, _| ds as f64 / 10.0);
+        let got = normalize_bed_periods(periods.clone(), &[], &[], &[], |ds, _| ds as f64 / 10.0, |b| b.end_ds + MAX_SLEEP_SIGNAL_EXTENSION_DS);
         assert_eq!(got, periods);
     }
 
@@ -4085,9 +4138,14 @@ mod tests {
                 "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
                  VALUES ('S1', 93, 'hrv_event', ?1, ?2, ?3, ?4)",
                 rusqlite::params![
-                    start_ds + 3000,
+                    // one 5-minute average after another, so the ring was worn throughout
+                    end_ds,
                     vec![hr, rmssd],
-                    format!("{{\"hr_bpm\":[{hr}],\"rmssd_ms\":[{rmssd}],\"interval_min\":5}}"),
+                    json!({
+                        "hr_bpm": vec![hr; (dur_ds / 3000) as usize],
+                        "rmssd_ms": vec![rmssd; (dur_ds / 3000) as usize],
+                        "interval_min": 5
+                    }).to_string(),
                     cap,
                 ],
             )
