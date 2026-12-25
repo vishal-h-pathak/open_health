@@ -734,6 +734,18 @@ final class HealthExportTests: XCTestCase {
         return Set(HealthExport.staleSamples(saved, wantedIDs: wanted, summary: summary).map(\.uuid))
     }
 
+    func testAnEmptyExportBlamesPermissionsOnlyWhenOneIsMissing() {
+        let held = Summary(nights: [desk().judged("hold")])
+        XCTAssertEqual(HealthExport.emptyStatus(held, allAllowed: false),
+                       "Nothing to export. Check Apple Health permissions for Oura Seam.")
+        XCTAssertEqual(HealthExport.emptyStatus(held, allAllowed: true),
+                       "Nothing to export yet. 1 period held: not confirmed as sleep.")
+        let two = Summary(nights: [desk().judged("hold"), desk().judged("hold"), desk().judged("remove")])
+        XCTAssertEqual(HealthExport.emptyStatus(two, allAllowed: true),
+                       "Nothing to export yet. 2 periods held: not confirmed as sleep.")
+        XCTAssertEqual(HealthExport.emptyStatus(Summary(nights: []), allAllowed: true), "Nothing to export yet.")
+    }
+
     func testOnlyAVerdictOfSleepWrites() {
         XCTAssertFalse(samples(desk()).isEmpty)
         // No verdict means an old core. It must not fall back to a guess.
