@@ -39,6 +39,8 @@ const MIN_SKIN_C: f64 = 28.0;
 /// An off-finger state counts for this long unless another event ends it sooner.
 const OFF_STATE_S: f64 = 12.0 * 3600.0;
 const MAX_STRETCH_S: f64 = MAX_SLEEP_SIGNAL_EXTENSION_DS as f64 / 10.0;
+/// The longest period that a stretch may produce.
+const MAX_STRETCHED_S: f64 = 9.0 * 3600.0;
 const THREE_HOURS_S: f64 = MIN_BASELINE_SLEEP_DS as f64 / 10.0;
 
 /// Pulse and off-finger states of the whole history, by wall clock.
@@ -62,6 +64,8 @@ pub(super) struct WearEvidence {
     pub(super) declared_off: bool,
     pub(super) cold: bool,
     pub(super) declared_cold: bool,
+    /// Skin temperature was recorded in the declared part and was not cold.
+    pub(super) declared_warm: bool,
 }
 
 fn block(unix: f64) -> i64 {
@@ -165,10 +169,10 @@ impl WearLog {
     ) -> WearEvidence {
         let blocks = |(start, end): (f64, f64)| (block(start), block(end - 1.0) + 1);
         let off_s = |(start, end): (f64, f64)| self.off_s(start, end);
-        let cold = |(start, end): (f64, f64)| {
+        let skin = |(start, end): (f64, f64)| {
             let inside: Vec<f64> =
                 temps.iter().filter(|(at, _)| (start..=end).contains(at)).map(|t| t.1).collect();
-            super::median_of(&inside).is_some_and(|c| c < MIN_SKIN_C)
+            super::median_of(&inside)
         };
         let (from, to) = blocks(period);
         let window = THREE_HOURS_S as i64 / WEAR_BLOCK_S;
@@ -181,29 +185,27 @@ impl WearLog {
             off_s: off_s(period),
             off: off_s(period) * 2.0 > period.1 - period.0,
             declared_off: off_s(declared) * 2.0 > declared.1 - declared.0,
-            cold: cold(period),
-            declared_cold: cold(declared),
+            cold: skin(period).is_some_and(|c| c < MIN_SKIN_C),
+            declared_cold: skin(declared).is_some_and(|c| c < MIN_SKIN_C),
+            declared_warm: skin(declared).is_some_and(|c| c >= MIN_SKIN_C),
         }
     }
 }
 
-/// How many seconds past its declared end sleep signals may carry a period, by the
-/// local clock. The pulse can end it sooner.
+/// How many seconds past its declared end sleep signals may carry a period of
+/// `length_s`, if the next declared bedtime starts `next_s` later. The pulse can end it
+/// sooner. No clock is involved, so a period has the same bounds at every UTC offset.
 ///
-/// The ring sometimes closes a bedtime early and never reopens it, so a short bedtime
-/// that starts between 22:00 and 07:00 may run on until 07:00. Any other short one gets
-/// three hours. One of three hours or more already holds the night: it stops at 07:00
-/// too, because a morning at a desk also produces sleep signals.
-pub(super) fn stretch_limit_s(start: f64, end: f64, daytime: (f64, f64)) -> f64 {
-    let day_s = 86_400.0;
-    let morning_h = daytime.0 + 2.0;
-    let to_morning = start + (morning_h * 3600.0 - start).rem_euclid(day_s) - end;
-    if end - start >= THREE_HOURS_S {
-        return to_morning.clamp(0.0, MAX_STRETCH_S);
+/// The ring sometimes closes a bedtime early and never reopens it, so a bedtime under
+/// three hours may grow to a whole night, up to the next bedtime. A longer one already
+/// holds most of the night and gets three hours. No period grows past nine hours.
+pub(super) fn stretch_limit_s(length_s: f64, next_s: f64) -> f64 {
+    let room = (MAX_STRETCHED_S - length_s).max(0.0);
+    if length_s >= THREE_HOURS_S || next_s <= MAX_STRETCH_S {
+        room.min(MAX_STRETCH_S)
+    } else {
+        room.min(next_s)
     }
-    let night_s = (morning_h - daytime.1).rem_euclid(24.0) * 3600.0;
-    let overnight = (start - daytime.1 * 3600.0).rem_euclid(day_s) < night_s;
-    if overnight { to_morning.max(MAX_STRETCH_S) } else { MAX_STRETCH_S }
 }
 
 /// Time the ring itself called sleep (`sleep_state` 1), from its per-window samples.
@@ -230,6 +232,8 @@ fn wear(evidence: &WearEvidence) -> Wear {
         Wear::Worn
     } else if e.declared_share <= MAX_UNWORN_SHARE
         && !e.worn_three_hours
+        // Warm skin with no pulse is more likely missing data and a stale state.
+        && !e.declared_warm
         && (e.declared_off || e.declared_cold)
     {
         Wear::Off
@@ -350,18 +354,29 @@ pub(super) fn judge(
         })
         .collect();
     let at = |offset: f64| judge_at(nights, &staged, &unix_s, offset, daytime);
-    let mut verdicts = at(offset_seconds(tz) as f64);
+    let (mut verdicts, episodes) = at(offset_seconds(tz) as f64);
     for hour in 0..24 {
-        for (verdict, other) in verdicts.iter_mut().zip(at(hour as f64 * 3600.0)) {
+        for (verdict, other) in verdicts.iter_mut().zip(at(hour as f64 * 3600.0).0) {
             verdict.keep.vitals |= other.vitals;
             verdict.keep.hrv |= other.recovery;
             verdict.keep.resting |= other.recovery && other.kind == "main";
         }
     }
+    // One night has one HRV and one resting heart rate. Once another part of the same
+    // night is the main sleep, this part gives them up.
+    for episode in &episodes {
+        let Some(&main) = episode.iter().find(|&&index| verdicts[index].kind == "main") else {
+            continue;
+        };
+        for &index in episode.iter().filter(|&&index| index != main) {
+            verdicts[index].keep.hrv = false;
+            verdicts[index].keep.resting = false;
+        }
+    }
     verdicts
 }
 
-/// The verdicts at one UTC offset.
+/// The verdicts at one UTC offset, and the periods that form one sleep.
 ///
 /// The ring closes a `bedtime_period` after any still spell, and the phone's model can
 /// read a quiet desk as light sleep. So those two together count only for a night:
@@ -375,7 +390,7 @@ fn judge_at(
     unix_s: &impl Fn(i64, i64) -> f64,
     offset: f64,
     daytime: (f64, f64),
-) -> Vec<Verdict> {
+) -> (Vec<Verdict>, Vec<Vec<usize>>) {
     let day_length = (daytime.1 - daytime.0).rem_euclid(24.0);
     let mut verdicts = Vec::with_capacity(nights.len());
     let mut candidates: Vec<Facts> = Vec::new();
@@ -465,7 +480,14 @@ fn judge_at(
         let too_awake = mostly_scored && asleep < MIN_ASLEEP_DS;
         let ring_night = long && ring_asleep as f64 >= MIN_ASLEEP_DS;
         // The ring closed the bedtime early, but the pulse and the stages went on.
-        let continued = mostly_scored && asleep * 2.0 >= total as f64 && pulse >= STRONG_WORN_SHARE;
+        // Such a stretch can also start on the sofa, so it must start at night.
+        let night_h = (daytime.0 + 2.0 - daytime.1).rem_euclid(24.0);
+        let starts_at_night =
+            (episode[0].start - daytime.1 * 3600.0).rem_euclid(86_400.0) < night_h * 3600.0;
+        let continued = starts_at_night
+            && mostly_scored
+            && asleep * 2.0 >= total as f64
+            && pulse >= STRONG_WORN_SHARE;
         // Stages that are still to come can show that this was no sleep.
         let pending = episode.iter().any(|f| nights[f.index].staging_issue == Some("pending"));
         let estimated_night = long
@@ -518,5 +540,6 @@ fn judge_at(
             verdict.recovery = false;
         }
     }
-    verdicts
+    let members = episodes.iter().map(|e| e.iter().map(|f| f.index).collect()).collect();
+    (verdicts, members)
 }

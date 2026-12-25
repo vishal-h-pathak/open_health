@@ -1653,6 +1653,8 @@ fn normalize_bed_periods(
             if same_epoch
                 && raw_gap_ds <= MAX_BED_BREAK_DS
                 && wall_gap_s <= MAX_BED_BREAK_DS as f64 / 10.0
+                // A long stretch is a guess. The next bedtime must not inherit it.
+                && previous.end_ds - previous.raw_end_ds <= MAX_SLEEP_SIGNAL_EXTENSION_DS
                 && !awake_throughout(previous.end_ds, period.start_ds)
             {
                 previous.end_ds = previous.end_ds.max(period.end_ds);
@@ -2360,10 +2362,14 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
         &ring_sleep_state,
         unix_s_at,
         |bed| {
-            let local = |ds| unix_s_at(ds, bed.captured_unix) + offset_seconds(tz) as f64;
-            let clock_s = sleep_evidence::stretch_limit_s(local(bed.start_ds), local(bed.end_ds), daytime);
             let end = unix_s_at(bed.end_ds, bed.captured_unix);
-            bed.end_ds + ((wear_log.worn_until(end, end + clock_s) - end) * 10.0) as i64
+            let next = declared_beds
+                .iter()
+                .map(|other| unix_s_at(other.start_ds, other.captured_unix) - end)
+                .filter(|gap| *gap > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            let stretch_s = sleep_evidence::stretch_limit_s((bed.end_ds - bed.start_ds) as f64 / 10.0, next);
+            bed.end_ds + ((wear_log.worn_until(end, end + stretch_s) - end) * 10.0) as i64
         },
     );
     // A night whose boot clock is untrustworthy cannot be placed on the calendar.
@@ -2792,7 +2798,7 @@ fn summarize(db: &Path, tz: f64, runner: &dyn ModelRunner, estimate_sleep: bool)
             "wake_ymd": wake_ymd,
             "start_unix": start_unix.round() as i64,
             "end_unix": end_unix.round() as i64,
-            "clock_source": clock.resolve(nt.end_ds, nt.captured_unix).source.label(),
+            "stretch_source": clock.resolve(nt.end_ds, nt.captured_unix).source.label(),
             "start_ds": nt.start_ds, // exact bedtime key for on-device model injection
             "end_ds": nt.end_ds,
             // Android's interim schema likewise preserves bedtime_start/end_original

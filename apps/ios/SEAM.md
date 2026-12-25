@@ -18,6 +18,8 @@ The app exports a period only if it is sure enough that you slept. Known limits:
 - Lying still but awake past midnight, for three hours or more, can count as sleep.
 - Sleep that falls mostly between 09:00 and 20:00, such as 06:20 to 13:20, is held: nothing is written.
   Set the bedtime by hand, or change the daytime hours in the profile.
+- If the ring ends a bedtime early and you stay on at a desk after waking, up to nine hours in all can
+  count as that night. If it ends early and started before 22:00, the night is held.
 - If you get up before midnight and go back to bed, the first part is held. The second part exports
   only if it lasts three hours or more.
 - A nap exports only if the ring itself recorded sleep, or if you set its bedtime.

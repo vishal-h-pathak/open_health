@@ -341,9 +341,10 @@ lives in **three places that must stay in sync**:
 The ring can close a raw `bedtime_period` during a brief awakening even though sleep
 continues. `oura-summary::normalize_bed_periods` repairs the model boundary in two stages:
 
-- explicit sleep-only ACM, temperature, and SpO₂ packets extend a raw end by up to
-  three hours, while the pulse goes on. A bedtime under three hours that starts between 22:00 and
-  07:00 can run on until 07:00. One of three hours or more stops at 07:00;
+- explicit sleep-only ACM, temperature, and SpO₂ packets extend a raw end while
+  the pulse goes on: by up to three hours, or for a bedtime under three hours up to the next
+  bedtime. No period grows past nine hours. The local clock plays no part, so the bounds are the
+  same at every UTC offset;
 - when a long sleep already has at least 30 minutes of that explicit premature-end
   evidence, continuous accepted HR/IBI bursts may carry the candidate window farther.
 

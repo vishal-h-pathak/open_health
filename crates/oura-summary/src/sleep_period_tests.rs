@@ -114,8 +114,9 @@ fn a_period_without_a_pulse_is_never_sleep() {
         assert_eq!((verdict(off).kind, verdict(off).export), ("rest", Export::Remove));
         let manual = Night { wear: off, manual_bedtime: true, ..period(0, 240) };
         assert_eq!(verdicts(vec![(manual, &[])])[0].export, Export::Hold);
-        // Three worn hours, or a worn bedtime with the ring put away after it.
-        let part = [WearEvidence { worn_three_hours: true, ..off }, WearEvidence { declared_share: 1.0, ..off },
+        // Warm skin without a pulse, three worn hours, or a worn bedtime with the ring put away after it.
+        let part = [WearEvidence { worn_three_hours: true, ..off },
+                    WearEvidence { declared_warm: true, ..off }, WearEvidence { declared_share: 1.0, ..off },
                     WearEvidence { declared_cold: false, declared_off: false, ..off }];
         assert!(part.iter().all(|&w| verdict(w).export == Export::Hold));
     }
@@ -193,21 +194,17 @@ fn off_finger_states_run_until_the_next_event_or_expire() {
 }
 
 #[test]
-fn a_bedtime_stretches_to_the_morning_only_if_it_is_short_and_starts_at_night() {
-    let hours = |from: f64, to: f64| {
-        let limit = stretch_limit_s(from * 3600.0, to * 3600.0, (5.0, 22.0));
-        (limit / 36.0).round() / 100.0
-    };
-    assert_eq!(hours(22.0, 22.5), 8.5);
-    assert_eq!(hours(25.0, 27.9), 3.1);
-    assert_eq!(hours(21.9, 22.4), 3.0);
-    assert_eq!(hours(30.9, 31.0), 3.0);
-    assert_eq!(hours(14.0, 14.3), 3.0);
-    // Three hours or more hold the night already, and end with it.
-    assert_eq!(hours(23.0, 31.0), 0.0);
-    assert_eq!(hours(23.0, 29.0), 2.0);
-    assert_eq!(hours(23.0, 26.0), 3.0);
-    assert_eq!(hours(23.0, 33.0), 0.0);
+fn a_stretch_is_limited_by_elapsed_time() {
+    let hours = |length: f64, next: f64| stretch_limit_s(length * 3600.0, next * 3600.0) / 3600.0;
+    let never = f64::INFINITY;
+    assert_eq!(hours(1.0, never), 8.0);
+    assert_eq!(hours(1.0, 5.0), 5.0);
+    assert_eq!(hours(1.0, 3.0), 3.0);
+    assert_eq!(hours(1.0, 0.5), 3.0);
+    assert_eq!(hours(2.5, never), 6.5);
+    assert_eq!(hours(3.0, never), 3.0);
+    assert_eq!(hours(7.0, never), 2.0);
+    assert_eq!(hours(9.5, never), 0.0);
 }
 
 #[test]
@@ -258,6 +255,9 @@ fn a_bedtime_closed_early_needs_a_strong_pulse_and_sleep() {
     assert_eq!(export(early(0.95, 0), &[]), Export::Hold);
     assert_eq!(export(early(0.95, 0), &[(4, 211), (2, 209)]), Export::Hold);
     assert_eq!(export(early(0.95, 720), asleep), Export::Hold);
+    // It must also start between 22:00 and 07:00.
+    assert_eq!(export(early(0.95, -120), asleep), Export::Sleep);
+    assert_eq!(export(early(0.95, -121), asleep), Export::Hold);
 }
 
 #[test]
@@ -384,6 +384,18 @@ fn recording(
     streams: &[Stream],
     states: &[(i64, i64)],
 ) -> Value {
+    recording_at(&[0], true, hour, bedtimes, streams, states).remove(0)
+}
+
+/// The same, read by a phone at each of these UTC offsets, with or without the sleep model.
+fn recording_at(
+    offsets: &[i64],
+    staged: bool,
+    hour: i64,
+    bedtimes: &[std::ops::Range<i64>],
+    streams: &[Stream],
+    states: &[(i64, i64)],
+) -> Vec<Value> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("open-health-recording-{}-{id}", std::process::id()));
@@ -411,7 +423,9 @@ fn recording(
         for ds in part.ds.clone().step_by(300) {
             let wobble = (ds / 300 % 7) as f64 / 100.0;
             insert(0x72, ds, json!({"acm_mad": [0.04 + wobble, 0.06 + wobble, 0.03, 0.006, 0.008, 0.002]}));
-            insert(0x75, ds, json!({"temps_c": [part.temp + wobble]}));
+            if !part.temp.is_nan() {
+                insert(0x75, ds, json!({"temps_c": [part.temp + wobble]}));
+            }
         }
         for ds in part.ds.clone().step_by(50).filter(|_| part.pulse) {
             let shift = ds / 50 % 5 * 12;
@@ -423,9 +437,15 @@ fn recording(
     }
     conn.execute_batch("COMMIT").unwrap();
     drop(conn);
-    let summary = build_summary_with_sleep(&db, 0).unwrap();
+    let summaries = offsets
+        .iter()
+        .map(|&tz| match staged {
+            true => build_summary_with_sleep(&db, tz).unwrap(),
+            false => build_summary(&db, tz, &NoModelRunner).unwrap(),
+        })
+        .collect();
     std::fs::remove_dir_all(&dir).unwrap();
-    summary
+    summaries
 }
 
 /// (start, end, kind, export) of each period, oldest first.
@@ -474,9 +494,12 @@ fn a_ring_on_the_table_overnight_is_not_sleep() {
     };
     assert_eq!(table(24.0, &[]).3, "remove");
     assert_eq!(table(34.0, &[]).3, "hold");
-    assert_eq!(table(34.0, &[(0, 1)]).3, "remove");
-    assert_eq!(table(34.0, &[(0, 2)]).3, "remove");
-    assert_eq!(table(34.0, &[(0, 2), (600, 3)]).3, "hold");
+    assert_eq!(table(f64::NAN, &[(0, 1)]).3, "remove");
+    assert_eq!(table(f64::NAN, &[(0, 2)]).3, "remove");
+    assert_eq!(table(f64::NAN, &[(0, 2), (600, 3)]).3, "hold");
+    // Warm skin: the pulse data is missing and the state is stale.
+    assert_eq!(table(28.0, &[(0, 1)]).3, "hold");
+    assert_eq!(table(28.0, &[(0, 2)]).3, "hold");
 }
 
 #[test]
@@ -494,10 +517,34 @@ fn skin_temperature_and_a_stale_state_do_not_block_a_good_night() {
 
 #[test]
 fn a_bedtime_closed_after_an_hour_keeps_the_whole_night() {
-    let summary = recording(0, &[0..HOUR], &[stream(0..=9 * HOUR, true, 34.0)], &[]);
-    // The signals go on until 09:00, but the night ends at 07:00.
-    assert_eq!(outcome(&summary), [row("00:00", "07:00", "main", "sleep")]);
+    let night = [stream(0..=7 * HOUR, true, 34.0)];
+    let summary = recording(-1, &[0..HOUR], &night, &[]);
+    assert_eq!(outcome(&summary), [row("23:00", "06:00", "main", "sleep")]);
     assert_eq!(summary["nights"][0]["sleep_evidence"]["declared_ds"], HOUR);
+}
+
+#[test]
+fn the_bounds_of_a_period_do_not_depend_on_the_utc_offset() {
+    let bed = 9 * HOUR + HOUR / 2;
+    let day = [stream(0..=9 * HOUR + 3000, true, 34.0), stream(bed..=20 * HOUR, true, 34.0)];
+    let early = [stream(0..=7 * HOUR, true, 34.0)];
+    let cases: [(i64, &[std::ops::Range<i64>], &[Stream]); 3] = [
+        (-1, &[0..HOUR], &early),
+        (-1, &[0..5 * HOUR], &early),
+        (-10, &[0..12_000, bed..17 * HOUR], &day),
+    ];
+    for (hour, beds, streams) in cases {
+        let offsets: Vec<i64> = (-12..=14).collect();
+        let summaries = recording_at(&offsets, false, hour, beds, streams, &[]);
+        let bounds = |summary: &Value| -> Vec<(Value, Value)> {
+            let nights = summary["nights"].as_array().unwrap();
+            assert!(nights.iter().all(|n| n["sleep_export"] != "remove"));
+            nights.iter().map(|n| (n["start_unix"].clone(), n["end_unix"].clone())).collect()
+        };
+        for (tz, summary) in offsets.iter().zip(&summaries) {
+            assert_eq!(bounds(summary), bounds(&summaries[12]), "{tz}");
+        }
+    }
 }
 
 #[test]
@@ -506,13 +553,13 @@ fn a_finished_night_does_not_run_on_into_the_day() {
     // From 23:00. The ring then lies on a table at 21 degrees until 16:00.
     let table = [stream(0..=8 * HOUR, true, 34.0), stream(8 * HOUR + 300..=17 * HOUR, false, 21.0)];
     assert_eq!(outcome(&recording(-1, &[night.clone()], &table, &[])), [row("23:00", "07:00", "main", "sleep")]);
-    // Or stays on, at a desk.
+    // Or stays on, at a desk: nine hours in all.
     let desk = [stream(0..=17 * HOUR, true, 34.0)];
-    assert_eq!(outcome(&recording(-1, &[night], &desk, &[])), [row("23:00", "07:00", "main", "sleep")]);
+    assert_eq!(outcome(&recording(-1, &[night], &desk, &[])), [row("23:00", "08:00", "main", "sleep")]);
+    assert_eq!(outcome(&recording(-1, &[0..HOUR], &desk, &[])), [row("23:00", "08:00", "main", "sleep")]);
     // The pulse also ends the night sooner than the packets do.
     let early = [stream(0..=5 * HOUR, true, 34.0), stream(5 * HOUR + 300..=8 * HOUR, false, 30.0)];
-    let summary = recording(0, &[0..HOUR], &early, &[]);
-    assert_eq!(outcome(&summary)[0].1, "05:00");
+    assert_eq!(outcome(&recording(0, &[0..HOUR], &early, &[]))[0].1, "05:00");
 }
 
 #[test]
@@ -520,12 +567,31 @@ fn a_still_moment_by_day_does_not_become_the_night() {
     // Still for 20 minutes at 14:00, packets until 23:05, and a real night from 23:30.
     let bed = 9 * HOUR + HOUR / 2;
     let streams = [stream(0..=9 * HOUR + 3000, true, 34.0), stream(bed..=17 * HOUR, true, 34.0)];
-    let summary = recording(-10, &[0..12_000, bed..17 * HOUR], &streams, &[]);
-    assert_eq!(outcome(&summary), [row("14:00", "17:20", "nap", "hold"), row("23:30", "07:00", "main", "sleep")]);
+    let periods = outcome(&recording(-10, &[0..12_000, bed..17 * HOUR], &streams, &[]));
+    assert_eq!(periods.len(), 2);
+    assert_eq!((&periods[0].1[..], &periods[0].3[..]), ("23:00", "hold"));
+    assert_eq!(periods[1], row("23:30", "07:00", "main", "sleep"));
+    // The packets do not stop before bed. The night still starts at its own bedtime.
+    let streams = [stream(0..=14 * HOUR, true, 34.0)];
+    let periods = outcome(&recording(-7, &[0..12_000, 13 * HOUR / 2..14 * HOUR], &streams, &[]));
+    assert_eq!((periods.len(), &periods[0].1[..], &periods[0].3[..]), (2, "23:30", "hold"));
+    assert_eq!(periods[1], row("23:30", "07:00", "main", "sleep"));
     // Still at 18:00 with packets all night, and no other bedtime.
-    let summary = recording(-6, &[0..12_000], &[stream(0..=13 * HOUR, true, 34.0)], &[]);
-    let periods = outcome(&summary);
-    assert_eq!((periods.len(), &periods[0].0[..], &periods[0].1[..], &periods[0].3[..]), (1, "18:00", "21:20", "hold"));
+    let periods = outcome(&recording(-6, &[0..12_000], &[stream(0..=13 * HOUR, true, 34.0)], &[]));
+    assert_eq!((periods.len(), &periods[0].1[..], &periods[0].3[..]), (1, "03:00", "hold"));
+    assert_ne!(periods[0].2, "main");
+}
+
+#[test]
+fn only_the_main_part_of_a_night_keeps_recovery_values() {
+    // 23:00 to 03:00 was exported at 03:00. After 80 minutes up, 04:20 to 09:00.
+    let first = || period(-60, 180);
+    let alone = verdicts(vec![(first(), &[(2, 240)])])[0];
+    assert!(alone.kind == "main" && alone.recovery);
+    let both = verdicts(vec![(first(), &[(2, 240)]), (period(260, 540), &[(2, 280)])]);
+    assert_eq!((both[0].kind, both[0].export, both[1].kind), ("other", Export::Sleep, "main"));
+    assert_eq!(both[0].keep.labels(), ["vitals"]);
+    assert!(!both[0].recovery && both[1].recovery);
 }
 
 #[test]

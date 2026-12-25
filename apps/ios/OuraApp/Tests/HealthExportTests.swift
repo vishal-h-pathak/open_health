@@ -815,7 +815,10 @@ final class HealthExportTests: XCTestCase {
 
     func testANightKeepsItsSamplesWhenTheRingIsPutOnATable() throws {
         // 23:00 to 07:00, then the ring sends cold sleep packets from a table until 16:00.
-        let night = worn(0, 288_000)
+        let night = worn(0, 288_000) + """
+        ;WITH RECURSIVE ticks(t) AS (SELECT 0 UNION ALL SELECT t+300 FROM ticks WHERE t<288000)
+        INSERT INTO events(tag, ring_timestamp, decoded_json) SELECT 0x75, t, '{"temps_c":[34.0]}' FROM ticks;
+        """
         let before = try summary(tz: 0, night)
         let saved = HealthExport.buildSamples(before, types: HealthExport.shareTypes)
         XCTAssertTrue(saved.contains { id($0) == "openoura.rhr.0" })
@@ -825,8 +828,12 @@ final class HealthExportTests: XCTestCase {
           SELECT 0x72, t, '{"acm_mad":[0,0,0,0,0,0]}' FROM ticks UNION ALL
           SELECT 0x75, t, '{"temps_c":[21.0]}' FROM ticks;
         """)
-        XCTAssertEqual(after.nights.first?.end_ds, 288_000)
+        // The pulse is counted in 5-minute blocks, so the end can move by one.
+        let end = try XCTUnwrap(after.nights.first?.end_ds)
+        XCTAssertTrue((288_000...291_000).contains(end), "\(end)")
         XCTAssertEqual(Set(HealthExport.buildSamples(after, types: HealthExport.shareTypes).map(id)), Set(saved.map(id)))
+        let wanted = Set(HealthExport.buildSamples(after, types: HealthExport.shareTypes).map(id))
+        XCTAssertTrue(HealthExport.staleSamples(saved, wantedIDs: wanted, summary: after).isEmpty)
         XCTAssertTrue(HealthExport.staleSamples(saved, wantedIDs: [], summary: Summary(nights: [
             try XCTUnwrap(after.nights.first).judged("hold")])).isEmpty)
     }
@@ -844,6 +851,49 @@ final class HealthExportTests: XCTestCase {
             XCTAssertTrue(HealthExport.staleSamples(saved, wantedIDs: wanted, summary: away).isEmpty, "\(tz)")
         }
         XCTAssertEqual(try summary(tz: 9, parts).nights.map(\.sleep_export), ["hold", "hold"])
+    }
+
+    func testAFlightDeletesNothingFromANightThatClosedEarly() throws {
+        // 23:00 to 06:00. The ring closed the bedtime after an hour and kept recording.
+        let packets = worn(0, 36_000) + """
+        ;WITH RECURSIVE ticks(t) AS (SELECT 0 UNION ALL SELECT t+60 FROM ticks WHERE t<252000)
+        INSERT INTO events(tag, ring_timestamp, decoded_json)
+          SELECT 0x60,t,'{"ibi_ms":[990,1010,990,1010,990,1010],"amplitude":[120,120,120,120,120,120]}' FROM ticks WHERE t>0
+          UNION ALL SELECT 0x5d,t,'{"interval_min":5,"hr_bpm":[54],"rmssd_ms":[61]}' FROM ticks WHERE t%3000=0 AND t>36000
+          UNION ALL SELECT 0x72,t,'{"acm_mad":[0.1,0.02,0.1,0.01,0.02,0.01]}' FROM ticks WHERE t%300=0
+          UNION ALL SELECT 0x75,t,'{"temps_c":[34.1]}' FROM ticks WHERE t%300=0;
+        """
+        let home = try summary(tz: 0, packets)
+        let night = try XCTUnwrap(home.nights.first)
+        XCTAssertEqual(night.sleep_export, "sleep")
+        XCTAssertGreaterThan(night.durationS, 6.9 * 3600)
+        let saved = HealthExport.buildSamples(home, types: HealthExport.shareTypes)
+        XCTAssertGreaterThan(saved.count, 80)
+        for tz in Int64(-12)...14 {
+            let away = try summary(tz: tz, packets)
+            XCTAssertEqual(away.nights.map(\.end_unix), [night.end_unix], "\(tz)")
+            let wanted = Set(HealthExport.buildSamples(away, types: HealthExport.shareTypes).map(id))
+            XCTAssertTrue(HealthExport.staleSamples(saved, wantedIDs: wanted, summary: away).isEmpty, "\(tz)")
+        }
+    }
+
+    func testANightExportedAtThreeHasOneRestingHeartRateInTheMorning() throws {
+        // 23:00 to 03:00, exported then. Up for 80 minutes, and asleep again until 09:00.
+        let first = worn(0, 144_000), second = worn(192_000, 360_000)
+        let early = try summary(tz: 0, first)
+        let saved = HealthExport.buildSamples(early, types: HealthExport.shareTypes)
+        XCTAssertTrue(saved.contains { id($0) == "openoura.rhr.0" })
+        let morning = try summary(tz: 0, first + second)
+        let wanted = HealthExport.buildSamples(morning, types: HealthExport.shareTypes)
+        let gone = Set(HealthExport.staleSamples(saved, wantedIDs: Set(wanted.map(id)), summary: morning).map(id))
+        let stored = Set(saved.map(id)).subtracting(gone).union(wanted.map(id))
+        XCTAssertEqual(stored.filter { $0.hasPrefix("openoura.rhr.") }, ["openoura.rhr.192000"])
+        if HealthExport.ringHRVType != nil {
+            XCTAssertEqual(stored.filter { $0.hasPrefix("openoura.hrv.") }, ["openoura.hrv.rmssd.192000"])
+        }
+        // The sleep and heart rate of the first part stay.
+        XCTAssertTrue(gone.allSatisfy { $0.hasPrefix("openoura.rhr.") || $0.hasPrefix("openoura.hrv.") })
+        XCTAssertTrue(stored.contains("openoura.sleep.inbed.0"))
     }
 
     func testRingStagedNapKeepsItsSleepWhateverModelStagesIt() {
