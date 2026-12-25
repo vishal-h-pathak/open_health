@@ -628,26 +628,26 @@ public protocol RingSessionProtocol : AnyObject {
     
     /**
      * Save the history recorded since the last sync, over the live connection. A short
-     * incremental drain only: recovering a stale cursor is left to a full sync.
-     * Returns the number of new events.
+     * incremental drain only: recovering a stale cursor is left to a full sync. Ends as
+     * soon as streaming does. Returns the number of new events.
      */
     func drainLive(dbPath: String) async throws  -> UInt32
     
     /**
-     * Restart the time limit.
+     * Restart the time limit. False when streaming is already over.
      */
-    func extendLive() 
+    func extendLive()  -> Bool
     
     /**
-     * Authenticate and read the ring's state; with `stream`, then stream heart rate and
-     * the accelerometer for up to `limit_seconds`.
+     * Authenticate, undo what an earlier session left behind (`pending`, matched by
+     * serial), and go on as far as `mode` says; streaming lasts up to `limit_seconds`.
      *
      * `stop_live` ends it at any point and the ring is restored before this returns.
      * `cancel` is only for a dead link: nothing can be restored over it, so the saved
-     * baseline stays with the app, which passes it as `pending` next time (or to a
-     * sync through `set_pending_restore`).
+     * record stays with the app, which passes it as `pending` next time (or to a sync
+     * through `set_pending_restore`).
      */
-    func live(keyHex: String, stream: Bool, limitSeconds: UInt32, pending: HeartRateBaseline?, listener: LiveListener) async throws  -> LiveReport
+    func live(keyHex: String, mode: LiveMode, limitSeconds: UInt32, pending: [RingRestore], listener: LiveListener) async throws  -> LiveReport
     
     /**
      * The battery level read during `sync`, kept even when the sync later fails.
@@ -671,14 +671,14 @@ public protocol RingSessionProtocol : AnyObject {
     func pair(existingKeyHex: String?) async throws  -> PairReport
     
     /**
-     * True once `sync` has restored the state from `set_pending_restore`.
-     */
-    func pendingRestored()  -> Bool
-    
-    /**
      * Swift pushes each inbound BLE notification frame here.
      */
     func pushFrame(data: Data) 
+    
+    /**
+     * What was left after `sync` tried that; `None` when it had nothing to undo.
+     */
+    func restoreOutcome()  -> RingRestore?
     
     /**
      * The serial `sync` stores events under, once it has read it.
@@ -686,9 +686,9 @@ public protocol RingSessionProtocol : AnyObject {
     func ringSerial()  -> String?
     
     /**
-     * Have the next `sync` restore this state after it authenticates.
+     * Have the next `sync` undo the record that matches its ring, after it authenticates.
      */
-    func setPendingRestore(baseline: HeartRateBaseline) 
+    func setPendingRestore(pending: [RingRestore]) 
     
     /**
      * End live mode cleanly: the ring is restored before `live` returns.
@@ -791,8 +791,8 @@ open func cancel(reason: String) {try! rustCall() {
     
     /**
      * Save the history recorded since the last sync, over the live connection. A short
-     * incremental drain only: recovering a stale cursor is left to a full sync.
-     * Returns the number of new events.
+     * incremental drain only: recovering a stale cursor is left to a full sync. Ends as
+     * soon as streaming does. Returns the number of new events.
      */
 open func drainLive(dbPath: String)async throws  -> UInt32 {
     return
@@ -812,30 +812,31 @@ open func drainLive(dbPath: String)async throws  -> UInt32 {
 }
     
     /**
-     * Restart the time limit.
+     * Restart the time limit. False when streaming is already over.
      */
-open func extendLive() {try! rustCall() {
+open func extendLive() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_oura_core_fn_method_ringsession_extend_live(self.uniffiClonePointer(),$0
     )
-}
+})
 }
     
     /**
-     * Authenticate and read the ring's state; with `stream`, then stream heart rate and
-     * the accelerometer for up to `limit_seconds`.
+     * Authenticate, undo what an earlier session left behind (`pending`, matched by
+     * serial), and go on as far as `mode` says; streaming lasts up to `limit_seconds`.
      *
      * `stop_live` ends it at any point and the ring is restored before this returns.
      * `cancel` is only for a dead link: nothing can be restored over it, so the saved
-     * baseline stays with the app, which passes it as `pending` next time (or to a
-     * sync through `set_pending_restore`).
+     * record stays with the app, which passes it as `pending` next time (or to a sync
+     * through `set_pending_restore`).
      */
-open func live(keyHex: String, stream: Bool, limitSeconds: UInt32, pending: HeartRateBaseline?, listener: LiveListener)async throws  -> LiveReport {
+open func live(keyHex: String, mode: LiveMode, limitSeconds: UInt32, pending: [RingRestore], listener: LiveListener)async throws  -> LiveReport {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_oura_core_fn_method_ringsession_live(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(keyHex),FfiConverterBool.lower(stream),FfiConverterUInt32.lower(limitSeconds),FfiConverterOptionTypeHeartRateBaseline.lower(pending),FfiConverterCallbackInterfaceLiveListener.lower(listener)
+                    FfiConverterString.lower(keyHex),FfiConverterTypeLiveMode.lower(mode),FfiConverterUInt32.lower(limitSeconds),FfiConverterSequenceTypeRingRestore.lower(pending),FfiConverterCallbackInterfaceLiveListener.lower(listener)
                 )
             },
             pollFunc: ffi_oura_core_rust_future_poll_rust_buffer,
@@ -888,16 +889,6 @@ open func pair(existingKeyHex: String?)async throws  -> PairReport {
 }
     
     /**
-     * True once `sync` has restored the state from `set_pending_restore`.
-     */
-open func pendingRestored() -> Bool {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_oura_core_fn_method_ringsession_pending_restored(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
      * Swift pushes each inbound BLE notification frame here.
      */
 open func pushFrame(data: Data) {try! rustCall() {
@@ -905,6 +896,16 @@ open func pushFrame(data: Data) {try! rustCall() {
         FfiConverterData.lower(data),$0
     )
 }
+}
+    
+    /**
+     * What was left after `sync` tried that; `None` when it had nothing to undo.
+     */
+open func restoreOutcome() -> RingRestore? {
+    return try!  FfiConverterOptionTypeRingRestore.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_restore_outcome(self.uniffiClonePointer(),$0
+    )
+})
 }
     
     /**
@@ -918,11 +919,11 @@ open func ringSerial() -> String? {
 }
     
     /**
-     * Have the next `sync` restore this state after it authenticates.
+     * Have the next `sync` undo the record that matches its ring, after it authenticates.
      */
-open func setPendingRestore(baseline: HeartRateBaseline) {try! rustCall() {
+open func setPendingRestore(pending: [RingRestore]) {try! rustCall() {
     uniffi_oura_core_fn_method_ringsession_set_pending_restore(self.uniffiClonePointer(),
-        FfiConverterTypeHeartRateBaseline.lower(baseline),$0
+        FfiConverterSequenceTypeRingRestore.lower(pending),$0
     )
 }
 }
@@ -1017,17 +1018,15 @@ public func FfiConverterTypeRingSession_lower(_ value: RingSession) -> UnsafeMut
 
 
 /**
- * Daytime heart-rate state of one ring, as it was before live mode changed it.
+ * Daytime heart-rate setting of a ring.
  */
-public struct HeartRateBaseline {
-    public var serial: String
+public struct HeartRateSetting {
     public var mode: UInt8
     public var subscription: UInt8
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(serial: String, mode: UInt8, subscription: UInt8) {
-        self.serial = serial
+    public init(mode: UInt8, subscription: UInt8) {
         self.mode = mode
         self.subscription = subscription
     }
@@ -1035,11 +1034,8 @@ public struct HeartRateBaseline {
 
 
 
-extension HeartRateBaseline: Equatable, Hashable {
-    public static func ==(lhs: HeartRateBaseline, rhs: HeartRateBaseline) -> Bool {
-        if lhs.serial != rhs.serial {
-            return false
-        }
+extension HeartRateSetting: Equatable, Hashable {
+    public static func ==(lhs: HeartRateSetting, rhs: HeartRateSetting) -> Bool {
         if lhs.mode != rhs.mode {
             return false
         }
@@ -1050,7 +1046,6 @@ extension HeartRateBaseline: Equatable, Hashable {
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(serial)
         hasher.combine(mode)
         hasher.combine(subscription)
     }
@@ -1060,18 +1055,16 @@ extension HeartRateBaseline: Equatable, Hashable {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeHeartRateBaseline: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HeartRateBaseline {
+public struct FfiConverterTypeHeartRateSetting: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HeartRateSetting {
         return
-            try HeartRateBaseline(
-                serial: FfiConverterString.read(from: &buf), 
+            try HeartRateSetting(
                 mode: FfiConverterUInt8.read(from: &buf), 
                 subscription: FfiConverterUInt8.read(from: &buf)
         )
     }
 
-    public static func write(_ value: HeartRateBaseline, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.serial, into: &buf)
+    public static func write(_ value: HeartRateSetting, into buf: inout [UInt8]) {
         FfiConverterUInt8.write(value.mode, into: &buf)
         FfiConverterUInt8.write(value.subscription, into: &buf)
     }
@@ -1081,15 +1074,15 @@ public struct FfiConverterTypeHeartRateBaseline: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeHeartRateBaseline_lift(_ buf: RustBuffer) throws -> HeartRateBaseline {
-    return try FfiConverterTypeHeartRateBaseline.lift(buf)
+public func FfiConverterTypeHeartRateSetting_lift(_ buf: RustBuffer) throws -> HeartRateSetting {
+    return try FfiConverterTypeHeartRateSetting.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeHeartRateBaseline_lower(_ value: HeartRateBaseline) -> RustBuffer {
-    return FfiConverterTypeHeartRateBaseline.lower(value)
+public func FfiConverterTypeHeartRateSetting_lower(_ value: HeartRateSetting) -> RustBuffer {
+    return FfiConverterTypeHeartRateSetting.lower(value)
 }
 
 
@@ -1309,7 +1302,7 @@ public func FfiConverterTypeLiveBattery_lower(_ value: LiveBattery) -> RustBuffe
 public struct LiveReport {
     public var end: LiveEnd
     /**
-     * True when everything live mode changed was confirmed restored by the ring.
+     * True when the ring confirmed that nothing is left to restore.
      */
     public var restored: Bool
 
@@ -1317,7 +1310,7 @@ public struct LiveReport {
     // declare one manually.
     public init(end: LiveEnd, 
         /**
-         * True when everything live mode changed was confirmed restored by the ring.
+         * True when the ring confirmed that nothing is left to restore.
          */restored: Bool) {
         self.end = end
         self.restored = restored
@@ -2135,6 +2128,95 @@ public func FfiConverterTypeRingInfo_lower(_ value: RingInfo) -> RustBuffer {
 }
 
 
+/**
+ * What has to be undone on ring `serial`.
+ */
+public struct RingRestore {
+    public var serial: String
+    /**
+     * The setting from before live mode, when live mode may have changed it.
+     */
+    public var heartRate: HeartRateSetting?
+    /**
+     * The accelerometer stream may be running.
+     */
+    public var accelerometer: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(serial: String, 
+        /**
+         * The setting from before live mode, when live mode may have changed it.
+         */heartRate: HeartRateSetting?, 
+        /**
+         * The accelerometer stream may be running.
+         */accelerometer: Bool) {
+        self.serial = serial
+        self.heartRate = heartRate
+        self.accelerometer = accelerometer
+    }
+}
+
+
+
+extension RingRestore: Equatable, Hashable {
+    public static func ==(lhs: RingRestore, rhs: RingRestore) -> Bool {
+        if lhs.serial != rhs.serial {
+            return false
+        }
+        if lhs.heartRate != rhs.heartRate {
+            return false
+        }
+        if lhs.accelerometer != rhs.accelerometer {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+        hasher.combine(heartRate)
+        hasher.combine(accelerometer)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRingRestore: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RingRestore {
+        return
+            try RingRestore(
+                serial: FfiConverterString.read(from: &buf), 
+                heartRate: FfiConverterOptionTypeHeartRateSetting.read(from: &buf), 
+                accelerometer: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RingRestore, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.serial, into: &buf)
+        FfiConverterOptionTypeHeartRateSetting.write(value.heartRate, into: &buf)
+        FfiConverterBool.write(value.accelerometer, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingRestore_lift(_ buf: RustBuffer) throws -> RingRestore {
+    return try FfiConverterTypeRingRestore.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingRestore_lower(_ value: RingRestore) -> RustBuffer {
+    return FfiConverterTypeRingRestore.lower(value)
+}
+
+
 public struct SyncReport {
     public var serial: String
     public var eventsSynced: UInt32
@@ -2222,11 +2304,16 @@ public func FfiConverterTypeSyncReport_lower(_ value: SyncReport) -> RustBuffer 
 public enum LiveEnd {
     
     /**
-     * Only the ring state was requested.
+     * `Restore` or `Info` finished.
      */
-    case infoOnly
+    case done
     case stopped
     case timeLimit
+    /**
+     * The ring's heart-rate setting is one this code does not know, or it could not be
+     * saved. Nothing was changed.
+     */
+    case refused
 }
 
 
@@ -2240,11 +2327,13 @@ public struct FfiConverterTypeLiveEnd: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .infoOnly
+        case 1: return .done
         
         case 2: return .stopped
         
         case 3: return .timeLimit
+        
+        case 4: return .refused
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2254,7 +2343,7 @@ public struct FfiConverterTypeLiveEnd: FfiConverterRustBuffer {
         switch value {
         
         
-        case .infoOnly:
+        case .done:
             writeInt(&buf, Int32(1))
         
         
@@ -2264,6 +2353,10 @@ public struct FfiConverterTypeLiveEnd: FfiConverterRustBuffer {
         
         case .timeLimit:
             writeInt(&buf, Int32(3))
+        
+        
+        case .refused:
+            writeInt(&buf, Int32(4))
         
         }
     }
@@ -2300,6 +2393,10 @@ public enum LiveEvent {
     case battery(battery: LiveBattery
     )
     /**
+     * The ring is about to be changed; its old state is saved.
+     */
+    case streaming
+    /**
      * One beat. `bpm` is set only when the ring marked the interval valid.
      */
     case beat(ibiMs: UInt16, bpm: UInt16?
@@ -2314,6 +2411,10 @@ public enum LiveEvent {
     )
     case streamUnavailable(stream: LiveStream, reason: String
     )
+    /**
+     * Streaming is over and the ring is being restored; it cannot be extended any more.
+     */
+    case stopping
 }
 
 
@@ -2333,17 +2434,21 @@ public struct FfiConverterTypeLiveEvent: FfiConverterRustBuffer {
         case 2: return .battery(battery: try FfiConverterTypeLiveBattery.read(from: &buf)
         )
         
-        case 3: return .beat(ibiMs: try FfiConverterUInt16.read(from: &buf), bpm: try FfiConverterOptionUInt16.read(from: &buf)
+        case 3: return .streaming
+        
+        case 4: return .beat(ibiMs: try FfiConverterUInt16.read(from: &buf), bpm: try FfiConverterOptionUInt16.read(from: &buf)
         )
         
-        case 4: return .motion(x: try FfiConverterInt16.read(from: &buf), y: try FfiConverterInt16.read(from: &buf), z: try FfiConverterInt16.read(from: &buf), spreadPercent: try FfiConverterDouble.read(from: &buf)
+        case 5: return .motion(x: try FfiConverterInt16.read(from: &buf), y: try FfiConverterInt16.read(from: &buf), z: try FfiConverterInt16.read(from: &buf), spreadPercent: try FfiConverterDouble.read(from: &buf)
         )
         
-        case 5: return .streamStarted(stream: try FfiConverterTypeLiveStream.read(from: &buf)
+        case 6: return .streamStarted(stream: try FfiConverterTypeLiveStream.read(from: &buf)
         )
         
-        case 6: return .streamUnavailable(stream: try FfiConverterTypeLiveStream.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        case 7: return .streamUnavailable(stream: try FfiConverterTypeLiveStream.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
         )
+        
+        case 8: return .stopping
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2363,14 +2468,18 @@ public struct FfiConverterTypeLiveEvent: FfiConverterRustBuffer {
             FfiConverterTypeLiveBattery.write(battery, into: &buf)
             
         
-        case let .beat(ibiMs,bpm):
+        case .streaming:
             writeInt(&buf, Int32(3))
+        
+        
+        case let .beat(ibiMs,bpm):
+            writeInt(&buf, Int32(4))
             FfiConverterUInt16.write(ibiMs, into: &buf)
             FfiConverterOptionUInt16.write(bpm, into: &buf)
             
         
         case let .motion(x,y,z,spreadPercent):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(5))
             FfiConverterInt16.write(x, into: &buf)
             FfiConverterInt16.write(y, into: &buf)
             FfiConverterInt16.write(z, into: &buf)
@@ -2378,15 +2487,19 @@ public struct FfiConverterTypeLiveEvent: FfiConverterRustBuffer {
             
         
         case let .streamStarted(stream):
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(6))
             FfiConverterTypeLiveStream.write(stream, into: &buf)
             
         
         case let .streamUnavailable(stream,reason):
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(7))
             FfiConverterTypeLiveStream.write(stream, into: &buf)
             FfiConverterString.write(reason, into: &buf)
             
+        
+        case .stopping:
+            writeInt(&buf, Int32(8))
+        
         }
     }
 }
@@ -2409,6 +2522,86 @@ public func FfiConverterTypeLiveEvent_lower(_ value: LiveEvent) -> RustBuffer {
 
 
 extension LiveEvent: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum LiveMode {
+    
+    /**
+     * Only undo what an earlier session left behind.
+     */
+    case restore
+    /**
+     * Also read the ring's state.
+     */
+    case info
+    /**
+     * Then stream.
+     */
+    case stream
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLiveMode: FfiConverterRustBuffer {
+    typealias SwiftType = LiveMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LiveMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .restore
+        
+        case 2: return .info
+        
+        case 3: return .stream
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LiveMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .restore:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .info:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .stream:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveMode_lift(_ buf: RustBuffer) throws -> LiveMode {
+    return try FfiConverterTypeLiveMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveMode_lower(_ value: LiveMode) -> RustBuffer {
+    return FfiConverterTypeLiveMode.lower(value)
+}
+
+
+
+extension LiveMode: Equatable, Hashable {}
 
 
 
@@ -2681,15 +2874,15 @@ public protocol LiveListener : AnyObject {
     func onEvent(event: LiveEvent) 
     
     /**
-     * Called before the ring is changed. Heart rate starts only if this returns true,
-     * so an app killed mid-stream can still restore the ring on its next connection.
+     * Called before the ring is changed. Nothing is changed unless this returns true, so
+     * an app killed mid-stream can still restore the ring on its next connection.
      */
-    func saveBaseline(baseline: HeartRateBaseline)  -> Bool
+    func saveRestore(restore: RingRestore)  -> Bool
     
     /**
-     * The ring has confirmed the saved state; the saved baseline can be deleted.
+     * What the ring has not confirmed after a restore. When empty, the saved copy can go.
      */
-    func baselineRestored() 
+    func restoreRemaining(remaining: RingRestore) 
     
 }
 
@@ -2725,9 +2918,9 @@ fileprivate struct UniffiCallbackInterfaceLiveListener {
                 writeReturn: writeReturn
             )
         },
-        saveBaseline: { (
+        saveRestore: { (
             uniffiHandle: UInt64,
-            baseline: RustBuffer,
+            restore: RustBuffer,
             uniffiOutReturn: UnsafeMutablePointer<Int8>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
@@ -2736,8 +2929,8 @@ fileprivate struct UniffiCallbackInterfaceLiveListener {
                 guard let uniffiObj = try? FfiConverterCallbackInterfaceLiveListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
                 }
-                return uniffiObj.saveBaseline(
-                     baseline: try FfiConverterTypeHeartRateBaseline.lift(baseline)
+                return uniffiObj.saveRestore(
+                     restore: try FfiConverterTypeRingRestore.lift(restore)
                 )
             }
 
@@ -2749,8 +2942,9 @@ fileprivate struct UniffiCallbackInterfaceLiveListener {
                 writeReturn: writeReturn
             )
         },
-        baselineRestored: { (
+        restoreRemaining: { (
             uniffiHandle: UInt64,
+            remaining: RustBuffer,
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
@@ -2759,7 +2953,8 @@ fileprivate struct UniffiCallbackInterfaceLiveListener {
                 guard let uniffiObj = try? FfiConverterCallbackInterfaceLiveListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
                 }
-                return uniffiObj.baselineRestored(
+                return uniffiObj.restoreRemaining(
+                     remaining: try FfiConverterTypeRingRestore.lift(remaining)
                 )
             }
 
@@ -3037,8 +3232,8 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeHeartRateBaseline: FfiConverterRustBuffer {
-    typealias SwiftType = HeartRateBaseline?
+fileprivate struct FfiConverterOptionTypeHeartRateSetting: FfiConverterRustBuffer {
+    typealias SwiftType = HeartRateSetting?
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
         guard let value = value else {
@@ -3046,13 +3241,13 @@ fileprivate struct FfiConverterOptionTypeHeartRateBaseline: FfiConverterRustBuff
             return
         }
         writeInt(&buf, Int8(1))
-        FfiConverterTypeHeartRateBaseline.write(value, into: &buf)
+        FfiConverterTypeHeartRateSetting.write(value, into: &buf)
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
-        case 1: return try FfiConverterTypeHeartRateBaseline.read(from: &buf)
+        case 1: return try FfiConverterTypeHeartRateSetting.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3149,6 +3344,30 @@ fileprivate struct FfiConverterOptionTypeRecordedValue: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeRecordedValue.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRingRestore: FfiConverterRustBuffer {
+    typealias SwiftType = RingRestore?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRingRestore.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRingRestore.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3299,6 +3518,31 @@ fileprivate struct FfiConverterSequenceTypeRingFeature: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeRingFeature.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRingRestore: FfiConverterRustBuffer {
+    typealias SwiftType = [RingRestore]
+
+    public static func write(_ value: [RingRestore], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRingRestore.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RingRestore] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RingRestore]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRingRestore.read(from: &buf))
         }
         return seq
     }
@@ -3456,6 +3700,16 @@ public func hourlyHrJson(dbPath: String, tzOffset: Int64, days: UInt32) -> Strin
 })
 }
 /**
+ * Whether the app's stored copy of a setting can be written to a ring.
+ */
+public func isRestorable(setting: HeartRateSetting) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_oura_core_fn_func_is_restorable(
+        FfiConverterTypeHeartRateSetting.lower(setting),$0
+    )
+})
+}
+/**
  * Read the newest recorded values of ring `serial`. Empty when there is no database.
  */
 public func latestRecorded(dbPath: String, serial: String, nowUnix: Double) -> LatestRecorded {
@@ -3568,6 +3822,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_func_hourly_hr_json() != 21410) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_func_is_restorable() != 12660) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_func_latest_recorded() != 46100) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3592,13 +3849,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_method_ringsession_cancel() != 11635) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_ringsession_drain_live() != 39854) {
+    if (uniffi_oura_core_checksum_method_ringsession_drain_live() != 46314) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_ringsession_extend_live() != 62746) {
+    if (uniffi_oura_core_checksum_method_ringsession_extend_live() != 28191) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_ringsession_live() != 27572) {
+    if (uniffi_oura_core_checksum_method_ringsession_live() != 5308) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_live_battery() != 16029) {
@@ -3607,16 +3864,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_method_ringsession_pair() != 40653) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_ringsession_pending_restored() != 18310) {
+    if (uniffi_oura_core_checksum_method_ringsession_push_frame() != 19557) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_ringsession_push_frame() != 19557) {
+    if (uniffi_oura_core_checksum_method_ringsession_restore_outcome() != 18831) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_ring_serial() != 50902) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_ringsession_set_pending_restore() != 43232) {
+    if (uniffi_oura_core_checksum_method_ringsession_set_pending_restore() != 48280) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_stop_live() != 29594) {
@@ -3634,10 +3891,10 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_method_livelistener_on_event() != 45869) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_livelistener_save_baseline() != 21939) {
+    if (uniffi_oura_core_checksum_method_livelistener_save_restore() != 50294) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_oura_core_checksum_method_livelistener_baseline_restored() != 35406) {
+    if (uniffi_oura_core_checksum_method_livelistener_restore_remaining() != 28079) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_syncprogresslistener_on_progress() != 32063) {

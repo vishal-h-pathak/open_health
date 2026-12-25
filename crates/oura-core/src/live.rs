@@ -1,19 +1,30 @@
 //! Live mode: opt-in streaming of heart rate and the accelerometer, plus read-only
 //! ring state.
 //!
-//! # What is written to the ring
+//! # What is sent to the ring
 //!
-//! Frames come from `oura_protocol::protocol` builders; the only feature written is
-//! `feature::DAYTIME_HR`, and no function here takes a feature id from a caller.
+//! Frames come from `oura_protocol::protocol` builders. The only feature whose setting is
+//! written is `feature::DAYTIME_HR`, and no function here takes a feature id from a caller.
 //!
-//! Start: `2f 02 20 02` (read daytime HR mode and subscription, which is saved by the
-//! app *before* anything changes), `2f 03 22 02 03` (mode CONNECTED_LIVE),
-//! `2f 03 26 02 02` (subscription LATEST), `06 07 20 00 00 00 <minutes u16> 00`
-//! (accelerometer, time-boxed by the ring itself).
+//! Every connection: `2f 01 2b` and `2f .. 2d <encrypted nonce>` (auth), then
+//! `18 03 08 00 10` (serial). If an earlier session left something to restore, the restore
+//! writes below follow. `0c 00` reads the battery.
+//!
+//! Reading the ring's state, also before streaming: `18 03 18 00 10` (hardware id),
+//! `16 01 02` (stream registration for this connection, as in every sync; a Ring 5 gets the
+//! further registrations of `OuraClient::setup_app_stream`), `08 03 00 00 00` (firmware),
+//! `2f 02 01 00` and `2f 02 01 01` (capabilities), `2f 02 20 <id>` for each of
+//! `protocol::CAPTURE_FEATURES` (status), `2f 02 24 02` and `2f 02 24 04` (cached values).
+//!
+//! Start: `2f 02 20 02` (heart-rate mode and subscription, which the app saves *before*
+//! anything changes), `2f 03 22 02 03` (mode CONNECTED_LIVE), `2f 03 26 02 02`
+//! (subscription LATEST), `06 07 20 00 00 00 <minutes u16> 00` (accelerometer, time-boxed
+//! by the ring itself).
 //! While running: the two heart-rate writes every 15 s (the ring reverts after about
-//! 20 s) and `0c 00` (battery) every 60 s.
-//! Stop: `06 04 00 00 00 00`, `2f 03 22 02 <saved mode>`, `2f 03 26 02 <saved
-//! subscription>`, then `2f 02 20 02` to check that the ring reports the saved state.
+//! 20 s), `0c 00` every 60 s, and the accelerometer request again when the limit is extended.
+//! Saving history: `28 01 00`, then `2f 0c 41 ..`, or `10 09 ..` on a ring without it.
+//! Restore: `2f 03 22 02 <saved mode>`, `2f 03 26 02 <saved subscription>`,
+//! `06 04 00 00 00 00`, then `2f 02 20 02` to read the setting back; at the end `0c 00`.
 //!
 //! `OuraClient::live_heart_rate` is deliberately not used. It also sends
 //! `1c 01 bf` (notification flags), which the ring cannot report and so nobody can
@@ -29,7 +40,7 @@ use oura_link::OuraClient;
 use oura_protocol::device::Battery;
 use oura_protocol::protocol::{self, feature, feature_mode, realtime, subscription_mode, Packet};
 use oura_store::storage::Store;
-use tokio::sync::watch;
+use tokio::sync::{broadcast::error::RecvError, watch};
 use tokio::time::Instant;
 
 use crate::{
@@ -37,12 +48,47 @@ use crate::{
     LiveBattery, RingSession, SyncError, SyncProgressListener,
 };
 
-/// Daytime heart-rate state of one ring, as it was before live mode changed it.
-#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
-pub struct HeartRateBaseline {
-    pub serial: String,
+/// Daytime heart-rate setting of a ring.
+#[derive(uniffi::Record, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartRateSetting {
     pub mode: u8,
     pub subscription: u8,
+}
+
+impl HeartRateSetting {
+    /// Only values a ring is known to report may ever be written back to one.
+    fn is_known(&self) -> bool {
+        self.mode <= feature_mode::REQUESTED
+            && [
+                subscription_mode::OFF,
+                subscription_mode::STATE,
+                subscription_mode::LATEST,
+                subscription_mode::FEATURE_DATA,
+            ]
+            .contains(&self.subscription)
+    }
+}
+
+/// What has to be undone on ring `serial`.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct RingRestore {
+    pub serial: String,
+    /// The setting from before live mode, when live mode may have changed it.
+    pub heart_rate: Option<HeartRateSetting>,
+    /// The accelerometer stream may be running.
+    pub accelerometer: bool,
+}
+
+impl RingRestore {
+    fn is_empty(&self) -> bool {
+        self.heart_rate.is_none() && !self.accelerometer
+    }
+}
+
+/// Whether the app's stored copy of a setting can be written to a ring.
+#[uniffi::export]
+pub fn is_restorable(setting: HeartRateSetting) -> bool {
+    setting.is_known()
 }
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
@@ -86,6 +132,8 @@ pub enum LiveStream {
 pub enum LiveEvent {
     Info { info: RingInfo },
     Battery { battery: LiveBattery },
+    /// The ring is about to be changed; its old state is saved.
+    Streaming,
     /// One beat. `bpm` is set only when the ring marked the interval valid.
     Beat { ibi_ms: u16, bpm: Option<u16> },
     /// The newest raw sample, with the spread of the vector length over the last
@@ -93,67 +141,110 @@ pub enum LiveEvent {
     Motion { x: i16, y: i16, z: i16, spread_percent: f64 },
     StreamStarted { stream: LiveStream },
     StreamUnavailable { stream: LiveStream, reason: String },
+    /// Streaming is over and the ring is being restored; it cannot be extended any more.
+    Stopping,
 }
 
 /// Swift implements this to receive live mode.
 #[uniffi::export(callback_interface)]
 pub trait LiveListener: Send + Sync {
     fn on_event(&self, event: LiveEvent);
-    /// Called before the ring is changed. Heart rate starts only if this returns true,
-    /// so an app killed mid-stream can still restore the ring on its next connection.
-    fn save_baseline(&self, baseline: HeartRateBaseline) -> bool;
-    /// The ring has confirmed the saved state; the saved baseline can be deleted.
-    fn baseline_restored(&self);
+    /// Called before the ring is changed. Nothing is changed unless this returns true, so
+    /// an app killed mid-stream can still restore the ring on its next connection.
+    fn save_restore(&self, restore: RingRestore) -> bool;
+    /// What the ring has not confirmed after a restore. When empty, the saved copy can go.
+    fn restore_remaining(&self, remaining: RingRestore);
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMode {
+    /// Only undo what an earlier session left behind.
+    Restore,
+    /// Also read the ring's state.
+    Info,
+    /// Then stream.
+    Stream,
 }
 
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveEnd {
-    /// Only the ring state was requested.
-    InfoOnly,
+    /// `Restore` or `Info` finished.
+    Done,
     Stopped,
     TimeLimit,
+    /// The ring's heart-rate setting is one this code does not know, or it could not be
+    /// saved. Nothing was changed.
+    Refused,
 }
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct LiveReport {
     pub end: LiveEnd,
-    /// True when everything live mode changed was confirmed restored by the ring.
+    /// True when the ring confirmed that nothing is left to restore.
     pub restored: bool,
 }
 
 /// Intervals, shortened by tests.
 #[derive(Clone, Copy)]
-struct Timing {
+pub(crate) struct Timing {
     burst: Duration,
     battery: Duration,
     motion: Duration,
     reply: Duration,
     retry: Duration,
+    /// Everything before streaming, including a leftover restore.
+    prepare: Duration,
+    /// One deadline for all restore writes, checks and retries. With the closing battery
+    /// read (2 s) and the wait for a drain (1 s) it stays below the app's 20 s stop limit.
+    restore: Duration,
+    /// The same for a sync, which may have only 25 s in the background.
+    sync_restore: Duration,
 }
 
-const TIMING: Timing = Timing {
+pub(crate) const TIMING: Timing = Timing {
     burst: LIVE_HR_BURST_EVERY,
     battery: Duration::from_secs(60),
     motion: Duration::from_millis(250),
     reply: Duration::from_secs(3),
     retry: Duration::from_millis(300),
+    prepare: Duration::from_secs(30),
+    restore: Duration::from_secs(12),
+    sync_restore: Duration::from_secs(6),
 };
-const RESTORE_ATTEMPTS: u32 = 3;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Stop and extend signals of a session.
 pub(crate) struct LiveControl {
     stop: watch::Sender<bool>,
     extend: watch::Sender<u32>,
+    /// Set when streaming is over, for whatever reason.
+    ending: watch::Sender<bool>,
+    /// Held by a running history drain.
+    drain: tokio::sync::Mutex<()>,
+    pub(crate) timing: Timing,
 }
 
 impl LiveControl {
     pub(crate) fn new() -> Self {
-        Self { stop: watch::channel(false).0, extend: watch::channel(0).0 }
+        Self {
+            stop: watch::channel(false).0,
+            extend: watch::channel(0).0,
+            ending: watch::channel(false).0,
+            drain: tokio::sync::Mutex::new(()),
+            timing: TIMING,
+        }
     }
+    // The senders live in `self`, so these waits cannot fail while it is awaited.
     async fn stopped(&self) {
-        // The sender lives in `self`, so this cannot fail while it is awaited.
         let _ = self.stop.subscribe().wait_for(|stop| *stop).await;
+    }
+    async fn ended(&self) {
+        let _ = self.ending.subscribe().wait_for(|end| *end).await;
+    }
+    /// End a running history drain and wait until it can send nothing more.
+    async fn end_drains(&self) {
+        self.ending.send_replace(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.drain.lock()).await;
     }
 }
 
@@ -175,13 +266,17 @@ async fn ask<T: Transport>(
 
 /// Read-only. `id` is always one of `protocol::CAPTURE_FEATURES`.
 async fn feature_status<T: Transport>(transport: &T, id: u8, wait: Duration) -> Option<FeatureStatus> {
-    let is_status = |p: &Packet| p.ext_tag() == Some(0x21) && p.payload.get(1) == Some(&id);
     let p = ask(transport, &protocol::req_feature_status(id), wait, |p| {
         // `00` is "unsupported", `2f` is "not authenticated".
-        is_status(p) || matches!(p.ext_tag(), Some(0x00) | Some(0x2f))
+        parse_status(p, id).is_some() || matches!(p.ext_tag(), Some(0x00) | Some(0x2f))
     })
     .await?;
-    (is_status(&p) && p.payload.len() >= 6).then(|| FeatureStatus {
+    parse_status(&p, id)
+}
+
+fn parse_status(p: &Packet, id: u8) -> Option<FeatureStatus> {
+    let matches = p.ext_tag() == Some(0x21) && p.payload.get(1) == Some(&id) && p.payload.len() >= 6;
+    matches.then(|| FeatureStatus {
         feature: p.payload[1],
         mode: p.payload[2],
         status: p.payload[3],
@@ -214,44 +309,83 @@ async fn set_daytime_hr<T: Transport>(
     Ok(())
 }
 
-/// The state to go back to. A ring already in CONNECTED_LIVE was left there by a client
-/// that did not clean up, so it goes back to the normal background state.
-fn baseline_from(serial: &str, status: &FeatureStatus) -> HeartRateBaseline {
-    let (mode, subscription) = if status.mode == feature_mode::CONNECTED_LIVE {
-        (feature_mode::AUTOMATIC, subscription_mode::OFF)
-    } else {
-        (status.mode, status.subscription)
-    };
-    HeartRateBaseline { serial: serial.into(), mode, subscription }
+/// The setting to go back to, or `None` for one this code does not know. Live leftovers
+/// of a client that did not clean up become the normal background state: CONNECTED_LIVE,
+/// or AUTOMATIC with the live subscription still on.
+fn setting_before(status: &FeatureStatus) -> Option<HeartRateSetting> {
+    let found = HeartRateSetting { mode: status.mode, subscription: status.subscription };
+    let leftover = found.mode == feature_mode::CONNECTED_LIVE
+        || (found.mode == feature_mode::AUTOMATIC && found.subscription == subscription_mode::LATEST);
+    if leftover {
+        return Some(HeartRateSetting { mode: feature_mode::AUTOMATIC, subscription: subscription_mode::OFF });
+    }
+    found.is_known().then_some(found)
 }
 
-/// Put the saved state back and check it by reading it from the ring.
-async fn restore_heart_rate<T: Transport>(transport: &T, saved: &HeartRateBaseline, timing: Timing) -> bool {
-    if saved.mode > feature_mode::REQUESTED {
-        return false; // never a state this module saves
-    }
-    for attempt in 0..RESTORE_ATTEMPTS {
-        if attempt > 0 {
-            tokio::time::sleep(timing.retry).await;
+/// Undo `what` within `budget` and return what the ring has not confirmed.
+///
+/// All writes go out before any reply is awaited, so a silent or refusing ring still gets
+/// every one of them. Heart rate is judged only by reading it back, the accelerometer by
+/// its acknowledgement. `acks_due` counts accelerometer requests from streaming that are
+/// still unanswered: the ring answers in order, so those replies are not the one for "off".
+async fn restore<T: Transport>(
+    transport: &T,
+    what: &RingRestore,
+    mut acks_due: u32,
+    budget: Duration,
+    timing: Timing,
+) -> RingRestore {
+    let id = feature::DAYTIME_HR;
+    let deadline = Instant::now() + budget;
+    let mut left = what.clone();
+    left.heart_rate = left.heart_rate.filter(HeartRateSetting::is_known);
+    while !left.is_empty() && Instant::now() < deadline {
+        let mut frames = transport.subscribe();
+        let mut writes = Vec::new();
+        if let Some(saved) = left.heart_rate {
+            writes.push(protocol::req_set_feature_mode(id, saved.mode));
+            writes.push(protocol::req_set_feature_subscription(id, saved.subscription));
         }
-        let _ = set_daytime_hr(transport, saved.mode, saved.subscription, timing.reply).await;
-        if let Some(now) = feature_status(transport, feature::DAYTIME_HR, timing.reply).await {
-            if (now.mode, now.subscription) == (saved.mode, saved.subscription) {
-                return true;
+        if left.accelerometer {
+            writes.push(protocol::req_realtime_off());
+        }
+        if left.heart_rate.is_some() {
+            writes.push(protocol::req_feature_status(id));
+        }
+        for write in &writes {
+            let _ = transport.write(write).await;
+        }
+
+        let (mut read_back, mut acknowledged) = (left.heart_rate.is_none(), !left.accelerometer);
+        let until = deadline.min(Instant::now() + timing.reply);
+        while !(read_back && acknowledged) {
+            let frame = match tokio::time::timeout_at(until, frames.recv()).await {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(RecvError::Lagged(_))) => continue,
+                Ok(Err(RecvError::Closed)) | Err(_) => break,
+            };
+            for p in Packet::parse_many(&frame) {
+                if let Some(now) = parse_status(&p, id) {
+                    read_back = true;
+                    if left.heart_rate.is_some_and(|s| (s.mode, s.subscription) == (now.mode, now.subscription)) {
+                        left.heart_rate = None;
+                    }
+                } else if p.tag == 0x07 && !acknowledged {
+                    if acks_due > 0 {
+                        acks_due -= 1;
+                    } else {
+                        acknowledged = true;
+                        left.accelerometer = p.payload.first() != Some(&0);
+                    }
+                }
             }
         }
-    }
-    false
-}
-
-async fn stop_accelerometer<T: Transport>(transport: &T, timing: Timing) -> bool {
-    for _ in 0..RESTORE_ATTEMPTS {
-        let reply = ask(transport, &protocol::req_realtime_off(), timing.reply, |p| p.tag == 0x07).await;
-        if reply.is_some_and(|p| p.payload.first() == Some(&0)) {
-            return true;
+        acks_due = 0;
+        if !left.is_empty() {
+            tokio::time::sleep_until(deadline.min(Instant::now() + timing.retry)).await;
         }
     }
-    false
+    left
 }
 
 /// Result codes as named by open_oura's CLI for the feature commands.
@@ -289,70 +423,62 @@ fn spread_percent(magnitudes: &[f64]) -> f64 {
     variance.sqrt() / mean * 100.0
 }
 
-/// What live mode has changed on the ring so far. Written before the change is sent.
-#[derive(Default)]
-struct Changed {
-    heart_rate: Option<HeartRateBaseline>,
-    accelerometer: bool,
-}
-
 fn minutes(limit: Duration) -> u16 {
     limit.as_secs().div_ceil(60).clamp(1, 60) as u16
+}
+
+/// What live mode has changed on the ring so far. Written before the change is sent.
+struct Changed {
+    restore: RingRestore,
+    /// Accelerometer requests the ring has not answered yet.
+    acks_due: u32,
 }
 
 /// What to stream from and to.
 struct Streaming<'a, T: Transport> {
     transport: &'a T,
-    serial: &'a str,
     limit: Duration,
     control: &'a LiveControl,
     listener: &'a dyn LiveListener,
-    /// A state from an earlier session that could not be restored yet. It stays the one
-    /// to go back to.
-    unresolved: Option<HeartRateBaseline>,
-    timing: Timing,
+    /// The ring reported its heart-rate setting, so it may be changed.
+    heart_rate: bool,
+    /// The state to go back to.
+    restore: RingRestore,
 }
 
 /// Stream until the time limit. Returning or being dropped leaves the ring changed; the
 /// caller restores it from `changed`.
 async fn stream<T: Transport>(s: &Streaming<'_, T>, changed: &Mutex<Changed>) {
-    let Streaming { transport, serial, limit, control, listener, unresolved, timing } = s;
-    let (transport, limit, timing) = (*transport, *limit, *timing);
+    let Streaming { transport, limit, control, listener, .. } = s;
+    let (transport, limit, timing) = (*transport, *limit, control.timing);
     let mut frames = transport.subscribe();
     let mut extend = control.extend.subscribe();
     let unavailable = |stream, reason| listener.on_event(LiveEvent::StreamUnavailable { stream, reason });
 
     let mut heart_rate = false;
-    match feature_status(transport, feature::DAYTIME_HR, timing.reply).await {
-        None => unavailable(
-            LiveStream::HeartRate,
-            "the ring did not report its heart-rate mode, so nothing was changed".into(),
-        ),
-        Some(status) => {
-            let saved = unresolved.clone().unwrap_or_else(|| baseline_from(serial, &status));
-            if listener.save_baseline(saved.clone()) {
-                changed.lock().unwrap().heart_rate = Some(saved);
-                let started =
-                    set_daytime_hr(transport, feature_mode::CONNECTED_LIVE, subscription_mode::LATEST, timing.reply)
-                        .await;
-                // Not worn (3) can change while the screen is open, so keep asking.
-                heart_rate = matches!(started, Ok(()) | Err(Some(3)));
-                match started {
-                    Ok(()) => listener.on_event(LiveEvent::StreamStarted { stream: LiveStream::HeartRate }),
-                    Err(code) => unavailable(LiveStream::HeartRate, result_reason(code)),
-                }
-            } else {
-                unavailable(
-                    LiveStream::HeartRate,
-                    "this iPhone could not save the ring's current setting, so nothing was changed".into(),
-                );
-            }
+    if s.heart_rate {
+        let started =
+            set_daytime_hr(transport, feature_mode::CONNECTED_LIVE, subscription_mode::LATEST, timing.reply).await;
+        // Not worn (3) can change while the screen is open, so keep asking.
+        heart_rate = matches!(started, Ok(()) | Err(Some(3)));
+        match started {
+            Ok(()) => listener.on_event(LiveEvent::StreamStarted { stream: LiveStream::HeartRate }),
+            Err(code) => unavailable(LiveStream::HeartRate, result_reason(code)),
         }
+    } else {
+        unavailable(
+            LiveStream::HeartRate,
+            "the ring did not report its heart-rate mode, so it was not changed".into(),
+        );
     }
 
-    changed.lock().unwrap().accelerometer = true;
     let request = |limit| protocol::req_set_realtime(realtime::ACM, minutes(limit), 0);
-    match ask(transport, &request(limit), timing.reply, |p| p.tag == 0x07).await {
+    changed.lock().unwrap().acks_due = 1;
+    let reply = ask(transport, &request(limit), timing.reply, |p| p.tag == 0x07).await;
+    if reply.is_some() {
+        changed.lock().unwrap().acks_due = 0;
+    }
+    match reply {
         Some(p) if p.payload.first() == Some(&0) => {
             listener.on_event(LiveEvent::StreamStarted { stream: LiveStream::Accelerometer })
         }
@@ -373,6 +499,7 @@ async fn stream<T: Transport>(s: &Streaming<'_, T>, changed: &Mutex<Changed>) {
             _ = tokio::time::sleep_until(deadline) => return,
             _ = extend.changed() => {
                 deadline = Instant::now() + limit;
+                changed.lock().unwrap().acks_due += 1;
                 let _ = transport.write(&request(limit)).await;
             }
             _ = tokio::time::sleep_until(next_burst) => {
@@ -398,6 +525,9 @@ async fn stream<T: Transport>(s: &Streaming<'_, T>, changed: &Mutex<Changed>) {
                         listener.on_event(beat);
                     } else if let Some(battery) = Battery::parse(&p).and_then(LiveBattery::checked) {
                         listener.on_event(LiveEvent::Battery { battery });
+                    } else if p.tag == 0x07 {
+                        let mut changed = changed.lock().unwrap();
+                        changed.acks_due = changed.acks_due.saturating_sub(1);
                     } else if p.tag == realtime::ACM_RESPONSE_TAG {
                         let samples = AcmSample::parse_frame(&p.encode());
                         magnitudes.extend(samples.iter().map(AcmSample::magnitude));
@@ -415,41 +545,25 @@ async fn stream<T: Transport>(s: &Streaming<'_, T>, changed: &Mutex<Changed>) {
     }
 }
 
-/// Undo everything in `changed`. True when the ring confirmed all of it.
-async fn restore<T: Transport>(
-    transport: &T,
-    changed: &Mutex<Changed>,
-    listener: &dyn LiveListener,
-    timing: Timing,
-) -> bool {
-    let (saved, accelerometer) = {
-        let changed = changed.lock().unwrap();
-        (changed.heart_rate.clone(), changed.accelerometer)
-    };
-    // First, because it silences the busiest stream.
-    let still = !accelerometer || stop_accelerometer(transport, timing).await;
-    let heart_rate = match saved {
-        None => true,
-        Some(saved) => {
-            let restored = restore_heart_rate(transport, &saved, timing).await;
-            if restored {
-                listener.baseline_restored();
-            }
-            restored
-        }
-    };
-    still && heart_rate
-}
-
-/// Stream until stopped or out of time, then always restore the ring.
+/// Save the ring's state, stream until stopped or out of time, then always restore it.
 async fn stream_and_restore<T: Transport>(s: Streaming<'_, T>) -> LiveReport {
-    let changed = Mutex::new(Changed::default());
+    if !s.listener.save_restore(s.restore.clone()) {
+        return LiveReport { end: LiveEnd::Refused, restored: true };
+    }
+    s.listener.on_event(LiveEvent::Streaming);
+    let changed = Mutex::new(Changed { restore: s.restore.clone(), acks_due: 0 });
     let end = tokio::select! {
         biased;
         _ = s.control.stopped() => LiveEnd::Stopped,
         _ = stream(&s, &changed) => LiveEnd::TimeLimit,
     };
-    let restored = restore(s.transport, &changed, s.listener, s.timing).await;
+    s.listener.on_event(LiveEvent::Stopping);
+    s.control.end_drains().await;
+    let Changed { restore: what, acks_due } = changed.into_inner().unwrap();
+    let timing = s.control.timing;
+    let left = restore(s.transport, &what, acks_due, timing.restore, timing).await;
+    let restored = left.is_empty();
+    s.listener.restore_remaining(left);
     LiveReport { end, restored }
 }
 
@@ -523,17 +637,16 @@ async fn read_info<T: Transport>(client: &OuraClient<T>, serial: String, timing:
     }
 }
 
-/// Restore a state left behind by a live session that lost its link. Does nothing when
-/// the saved state belongs to another ring.
+/// Undo what an earlier session left on ring `serial`, if anything. Returns what the ring
+/// has not confirmed; records of other rings are ignored.
 pub(crate) async fn restore_pending<T: Transport>(
     transport: &T,
     serial: &str,
-    pending: Option<&HeartRateBaseline>,
-) -> bool {
-    match pending {
-        Some(saved) if saved.serial == serial => restore_heart_rate(transport, saved, TIMING).await,
-        _ => false,
-    }
+    pending: &[RingRestore],
+    timing: Timing,
+) -> Option<RingRestore> {
+    let what = pending.iter().find(|p| p.serial == serial)?;
+    Some(restore(transport, what, 0, timing.sync_restore, timing).await)
 }
 
 struct Quiet;
@@ -543,19 +656,19 @@ impl SyncProgressListener for Quiet {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl RingSession {
-    /// Authenticate and read the ring's state; with `stream`, then stream heart rate and
-    /// the accelerometer for up to `limit_seconds`.
+    /// Authenticate, undo what an earlier session left behind (`pending`, matched by
+    /// serial), and go on as far as `mode` says; streaming lasts up to `limit_seconds`.
     ///
     /// `stop_live` ends it at any point and the ring is restored before this returns.
     /// `cancel` is only for a dead link: nothing can be restored over it, so the saved
-    /// baseline stays with the app, which passes it as `pending` next time (or to a
-    /// sync through `set_pending_restore`).
+    /// record stays with the app, which passes it as `pending` next time (or to a sync
+    /// through `set_pending_restore`).
     pub async fn live(
         &self,
         key_hex: String,
-        stream: bool,
+        mode: LiveMode,
         limit_seconds: u32,
-        pending: Option<HeartRateBaseline>,
+        pending: Vec<RingRestore>,
         listener: Box<dyn LiveListener>,
     ) -> Result<LiveReport, SyncError> {
         let mut cancelled = self.stop.subscribe();
@@ -563,7 +676,7 @@ impl RingSession {
             biased;
             reason = cancelled.wait_for(Option::is_some) => Err(SyncError::Interrupted {
                 reason: reason.ok().and_then(|r| r.clone()).unwrap_or_else(|| "cancelled".into()) }),
-            result = self.live_inner(key_hex, stream, limit_seconds, pending, listener) => result,
+            result = self.live_inner(key_hex, mode, limit_seconds, pending, listener) => result,
         }
     }
 
@@ -572,33 +685,43 @@ impl RingSession {
         self.live_control.stop.send_replace(true);
     }
 
-    /// Restart the time limit.
-    pub fn extend_live(&self) {
+    /// Restart the time limit. False when streaming is already over.
+    pub fn extend_live(&self) -> bool {
+        if *self.live_control.ending.borrow() || *self.live_control.stop.borrow() {
+            return false;
+        }
         self.live_control.extend.send_modify(|n| *n = n.wrapping_add(1));
+        true
     }
 
     /// Save the history recorded since the last sync, over the live connection. A short
-    /// incremental drain only: recovering a stale cursor is left to a full sync.
-    /// Returns the number of new events.
+    /// incremental drain only: recovering a stale cursor is left to a full sync. Ends as
+    /// soon as streaming does. Returns the number of new events.
     pub async fn drain_live(&self, db_path: String) -> Result<u32, SyncError> {
         let mut cancelled = self.stop.subscribe();
+        let control = &self.live_control;
+        let drain = async {
+            let _running = control.drain.lock().await;
+            self.drain_live_inner(db_path).await
+        };
         tokio::select! {
             biased;
             _ = cancelled.wait_for(Option::is_some) => Err(SyncError::Interrupted { reason: "cancelled".into() }),
-            _ = self.live_control.stopped() => Err(SyncError::Interrupted { reason: "live mode stopped".into() }),
+            _ = control.stopped() => Err(SyncError::Interrupted { reason: "live mode stopped".into() }),
+            _ = control.ended() => Err(SyncError::Interrupted { reason: "live mode ended".into() }),
             _ = tokio::time::sleep(DRAIN_TIMEOUT) => Err(SyncError::Failed("the ring's history took too long".into())),
-            result = self.drain_live_inner(db_path) => result,
+            result = drain => result,
         }
     }
 
-    /// Have the next `sync` restore this state after it authenticates.
-    pub fn set_pending_restore(&self, baseline: HeartRateBaseline) {
-        *self.pending_restore.lock().unwrap() = Some(baseline);
+    /// Have the next `sync` undo the record that matches its ring, after it authenticates.
+    pub fn set_pending_restore(&self, pending: Vec<RingRestore>) {
+        *self.pending_restore.lock().unwrap() = pending;
     }
 
-    /// True once `sync` has restored the state from `set_pending_restore`.
-    pub fn pending_restored(&self) -> bool {
-        self.pending_restored.load(Ordering::Relaxed)
+    /// What was left after `sync` tried that; `None` when it had nothing to undo.
+    pub fn restore_outcome(&self) -> Option<RingRestore> {
+        self.restore_outcome.lock().unwrap().clone()
     }
 }
 
@@ -610,60 +733,90 @@ impl RingSession {
     async fn live_inner(
         &self,
         key_hex: String,
-        stream: bool,
+        mode: LiveMode,
         limit_seconds: u32,
-        pending: Option<HeartRateBaseline>,
+        pending: Vec<RingRestore>,
         listener: Box<dyn LiveListener>,
     ) -> Result<LiveReport, SyncError> {
         let key = parse_key(&key_hex)
             .ok_or_else(|| SyncError::Failed("auth key must be 32 hex chars".into()))?;
         let client = OuraClient::new(self.live_transport());
-        let listener = listener.as_ref();
-        let prepare = async {
-            client.authenticate(&key).await.map_err(|e| SyncError::Failed(e.to_string()))?;
-            self.authenticated.store(true, Ordering::Relaxed);
-            // The same registration every sync sends; it lasts for this connection.
-            let _ = client.setup_app_stream().await;
-            let serial = client.serial().await.map_err(|e| SyncError::Failed(e.to_string()))?;
-            *self.ring_serial.lock().unwrap() = Some(serial.clone());
-            let mut unresolved = pending.filter(|p| p.serial == serial);
-            if restore_pending(client.transport(), &serial, unresolved.as_ref()).await {
-                listener.baseline_restored();
-                unresolved = None;
+        let (listener, timing) = (listener.as_ref(), self.live_control.timing);
+        let ended = |end, restored| Ok(LiveReport { end, restored });
+        let prepared = tokio::select! {
+            biased;
+            _ = self.live_control.stopped() => return ended(LiveEnd::Stopped, true),
+            _ = tokio::time::sleep(timing.prepare) => {
+                return Err(SyncError::Failed("the ring took too long to answer".into()));
             }
+            prepared = self.prepare(&client, &key, mode, &pending, listener) => prepared?,
+        };
+        let (left, status) = prepared;
+        if mode != LiveMode::Stream {
+            return ended(LiveEnd::Done, left.is_empty());
+        }
+        let before = match &status {
+            None => None,
+            Some(status) => match setting_before(status) {
+                None => return ended(LiveEnd::Refused, left.is_empty()),
+                before => before,
+            },
+        };
+        let report = stream_and_restore(Streaming {
+            transport: client.transport(),
+            limit: Duration::from_secs(limit_seconds.clamp(1, 3600).into()),
+            control: &self.live_control,
+            listener,
+            heart_rate: before.is_some(),
+            // A setting that an earlier session could not put back stays the one to go to.
+            restore: RingRestore { serial: left.serial, heart_rate: left.heart_rate.or(before), accelerometer: true },
+        })
+        .await;
+        // The closing level, for the battery log. A ring that did not confirm the restore
+        // has used up the time for it.
+        if report.restored && report.end != LiveEnd::Refused {
             if let Some(battery) = read_live_battery(&client).await {
                 listener.on_event(LiveEvent::Battery { battery });
             }
-            let info = read_info(&client, serial.clone(), TIMING).await;
-            listener.on_event(LiveEvent::Info { info });
-            Ok::<_, SyncError>((serial, unresolved))
-        };
-        let (serial, unresolved) = tokio::select! {
-            biased;
-            _ = self.live_control.stopped() => {
-                return Ok(LiveReport { end: LiveEnd::Stopped, restored: true });
-            }
-            prepared = prepare => prepared?,
-        };
-        if !stream {
-            return Ok(LiveReport { end: LiveEnd::InfoOnly, restored: true });
-        }
-        let limit = Duration::from_secs(limit_seconds.clamp(1, 3600).into());
-        let report = stream_and_restore(Streaming {
-            transport: client.transport(),
-            serial: &serial,
-            limit,
-            control: &self.live_control,
-            listener,
-            unresolved,
-            timing: TIMING,
-        })
-        .await;
-        // The closing level, for the battery log.
-        if let Some(battery) = read_live_battery(&client).await {
-            listener.on_event(LiveEvent::Battery { battery });
         }
         Ok(report)
+    }
+
+    /// Everything up to streaming. Returns what is left to restore, and for `Stream` the
+    /// heart-rate status.
+    async fn prepare(
+        &self,
+        client: &OuraClient<FfiTransport>,
+        key: &[u8; 16],
+        mode: LiveMode,
+        pending: &[RingRestore],
+        listener: &dyn LiveListener,
+    ) -> Result<(RingRestore, Option<FeatureStatus>), SyncError> {
+        let timing = self.live_control.timing;
+        client.authenticate(key).await.map_err(|e| SyncError::Failed(e.to_string()))?;
+        self.authenticated.store(true, Ordering::Relaxed);
+        let serial = client.serial().await.map_err(|e| SyncError::Failed(e.to_string()))?;
+        *self.ring_serial.lock().unwrap() = Some(serial.clone());
+        let mut left = RingRestore { serial: serial.clone(), heart_rate: None, accelerometer: false };
+        if let Some(remaining) = restore_pending(client.transport(), &serial, pending, timing).await {
+            listener.restore_remaining(remaining.clone());
+            left = remaining;
+        }
+        if let Some(battery) = read_live_battery(client).await {
+            listener.on_event(LiveEvent::Battery { battery });
+        }
+        if mode == LiveMode::Restore {
+            return Ok((left, None));
+        }
+        // The same registration every sync sends; it lasts for this connection.
+        let _ = client.setup_app_stream().await;
+        let info = read_info(client, serial, timing).await;
+        listener.on_event(LiveEvent::Info { info });
+        let status = match mode {
+            LiveMode::Stream => feature_status(client.transport(), feature::DAYTIME_HR, timing.reply).await,
+            _ => None,
+        };
+        Ok((left, status))
     }
 
     async fn drain_live_inner(&self, db_path: String) -> Result<u32, SyncError> {

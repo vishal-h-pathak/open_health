@@ -274,7 +274,7 @@ typedef void (*UniffiCallbackInterfaceLiveListenerMethod1)(uint64_t, RustBuffer,
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LIVE_LISTENER_METHOD2
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LIVE_LISTENER_METHOD2
-typedef void (*UniffiCallbackInterfaceLiveListenerMethod2)(uint64_t, void* _Nonnull, 
+typedef void (*UniffiCallbackInterfaceLiveListenerMethod2)(uint64_t, RustBuffer, void* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -298,8 +298,8 @@ typedef struct UniffiVTableCallbackInterfaceBleWriter {
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LIVE_LISTENER
 typedef struct UniffiVTableCallbackInterfaceLiveListener {
     UniffiCallbackInterfaceLiveListenerMethod0 _Nonnull onEvent;
-    UniffiCallbackInterfaceLiveListenerMethod1 _Nonnull saveBaseline;
-    UniffiCallbackInterfaceLiveListenerMethod2 _Nonnull baselineRestored;
+    UniffiCallbackInterfaceLiveListenerMethod1 _Nonnull saveRestore;
+    UniffiCallbackInterfaceLiveListenerMethod2 _Nonnull restoreRemaining;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceLiveListener;
 
@@ -344,12 +344,12 @@ uint64_t uniffi_oura_core_fn_method_ringsession_drain_live(void*_Nonnull ptr, Ru
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_EXTEND_LIVE
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_EXTEND_LIVE
-void uniffi_oura_core_fn_method_ringsession_extend_live(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+int8_t uniffi_oura_core_fn_method_ringsession_extend_live(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_LIVE
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_LIVE
-uint64_t uniffi_oura_core_fn_method_ringsession_live(void*_Nonnull ptr, RustBuffer key_hex, int8_t stream, uint32_t limit_seconds, RustBuffer pending, uint64_t listener
+uint64_t uniffi_oura_core_fn_method_ringsession_live(void*_Nonnull ptr, RustBuffer key_hex, RustBuffer mode, uint32_t limit_seconds, RustBuffer pending, uint64_t listener
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_LIVE_BATTERY
@@ -362,14 +362,14 @@ RustBuffer uniffi_oura_core_fn_method_ringsession_live_battery(void*_Nonnull ptr
 uint64_t uniffi_oura_core_fn_method_ringsession_pair(void*_Nonnull ptr, RustBuffer existing_key_hex
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PENDING_RESTORED
-#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PENDING_RESTORED
-int8_t uniffi_oura_core_fn_method_ringsession_pending_restored(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PUSH_FRAME
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PUSH_FRAME
 void uniffi_oura_core_fn_method_ringsession_push_frame(void*_Nonnull ptr, RustBuffer data, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_RESTORE_OUTCOME
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_RESTORE_OUTCOME
+RustBuffer uniffi_oura_core_fn_method_ringsession_restore_outcome(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_RING_SERIAL
@@ -379,7 +379,7 @@ RustBuffer uniffi_oura_core_fn_method_ringsession_ring_serial(void*_Nonnull ptr,
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_SET_PENDING_RESTORE
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_SET_PENDING_RESTORE
-void uniffi_oura_core_fn_method_ringsession_set_pending_restore(void*_Nonnull ptr, RustBuffer baseline, RustCallStatus *_Nonnull out_status
+void uniffi_oura_core_fn_method_ringsession_set_pending_restore(void*_Nonnull ptr, RustBuffer pending, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_STOP_LIVE
@@ -441,6 +441,11 @@ void uniffi_oura_core_fn_func_export_database(RustBuffer db_path, RustBuffer out
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_HOURLY_HR_JSON
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_HOURLY_HR_JSON
 RustBuffer uniffi_oura_core_fn_func_hourly_hr_json(RustBuffer db_path, int64_t tz_offset, uint32_t days, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_IS_RESTORABLE
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_IS_RESTORABLE
+int8_t uniffi_oura_core_fn_func_is_restorable(RustBuffer setting, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_FUNC_LATEST_RECORDED
@@ -795,6 +800,12 @@ uint16_t uniffi_oura_core_checksum_func_hourly_hr_json(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_IS_RESTORABLE
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_IS_RESTORABLE
+uint16_t uniffi_oura_core_checksum_func_is_restorable(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_LATEST_RECORDED
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_FUNC_LATEST_RECORDED
 uint16_t uniffi_oura_core_checksum_func_latest_recorded(void
@@ -873,15 +884,15 @@ uint16_t uniffi_oura_core_checksum_method_ringsession_pair(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_PENDING_RESTORED
-#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_PENDING_RESTORED
-uint16_t uniffi_oura_core_checksum_method_ringsession_pending_restored(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_PUSH_FRAME
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_PUSH_FRAME
 uint16_t uniffi_oura_core_checksum_method_ringsession_push_frame(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_RESTORE_OUTCOME
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_RESTORE_OUTCOME
+uint16_t uniffi_oura_core_checksum_method_ringsession_restore_outcome(void
     
 );
 #endif
@@ -927,15 +938,15 @@ uint16_t uniffi_oura_core_checksum_method_livelistener_on_event(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_SAVE_BASELINE
-#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_SAVE_BASELINE
-uint16_t uniffi_oura_core_checksum_method_livelistener_save_baseline(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_SAVE_RESTORE
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_SAVE_RESTORE
+uint16_t uniffi_oura_core_checksum_method_livelistener_save_restore(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_BASELINE_RESTORED
-#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_BASELINE_RESTORED
-uint16_t uniffi_oura_core_checksum_method_livelistener_baseline_restored(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_RESTORE_REMAINING
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_LIVELISTENER_RESTORE_REMAINING
+uint16_t uniffi_oura_core_checksum_method_livelistener_restore_remaining(void
     
 );
 #endif

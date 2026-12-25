@@ -493,8 +493,8 @@ pub struct RingSession {
     authenticated: AtomicBool,
     ring_serial: Mutex<Option<String>>,
     live_control: live::LiveControl,
-    pending_restore: Mutex<Option<live::HeartRateBaseline>>,
-    pending_restored: AtomicBool,
+    pending_restore: Mutex<Vec<live::RingRestore>>,
+    restore_outcome: Mutex<Option<live::RingRestore>>,
 }
 
 /// Bridges oura-link's `Transport` onto the Swift writer + the inbound frame channel.
@@ -609,8 +609,8 @@ impl RingSession {
             authenticated: AtomicBool::new(false),
             ring_serial: Mutex::new(None),
             live_control: live::LiveControl::new(),
-            pending_restore: Mutex::new(None),
-            pending_restored: AtomicBool::new(false),
+            pending_restore: Mutex::new(Vec::new()),
+            restore_outcome: Mutex::new(None),
         })
     }
 
@@ -777,10 +777,10 @@ impl RingSession {
         let info = client.firmware().await.ok();
         *self.ring_serial.lock().unwrap() = Some(serial.clone());
         // A live session that lost its link left this for the next connection.
-        let pending = self.pending_restore.lock().unwrap().take();
-        if live::restore_pending(client.transport(), &serial, pending.as_ref()).await {
-            self.pending_restored.store(true, Ordering::Relaxed);
-        }
+        let pending = std::mem::take(&mut *self.pending_restore.lock().unwrap());
+        let timing = self.live_control.timing;
+        *self.restore_outcome.lock().unwrap() =
+            live::restore_pending(client.transport(), &serial, &pending, timing).await;
 
         // Mutex<Store> keeps the future Send across the drain's awaits (rusqlite's
         // Connection is !Sync), while still writing incrementally (no buffering).
