@@ -614,6 +614,17 @@ struct SyncView: View {
                 Text(appVersion).font(Obs.mono(11)).foregroundStyle(Obs.muted)
             }
             VStack(spacing: 0) {
+                NavigationLink {
+                    RingLiveView()
+                } label: {
+                    SupportRowLabel(icon: "waveform", title: "Live",
+                                    detail: Keychain.loadKey() == nil ? "Pair your ring first"
+                                        : "Heart rate, motion and ring state now", trailing: "chevron.right")
+                }
+                .buttonStyle(.plain)
+                .disabled(Keychain.loadKey() == nil)
+                .opacity(Keychain.loadKey() == nil ? 0.45 : 1)
+                SupportDivider()
                 SupportRow(icon: "arrow.down.doc", title: "Export data",
                            detail: ring.exportStatus ?? "One file with every synced event",
                            disabled: ring.busy || ring.exportStatus != nil) {
@@ -954,6 +965,7 @@ struct RootView: View {
     private func applyLaunchArguments() {
         let args = CommandLine.arguments
         if args.contains("-openSync") { showSync = true }
+        if args.contains("-openLive") { showLive = true }
         if args.contains("-openAllDays") { showAllDays = true }
         if let index = args.firstIndex(of: "-openDay"), index + 1 < args.count {
             report = ReportSel(day: args[index + 1], sleep: !args.contains("activity"))
@@ -961,6 +973,7 @@ struct RootView: View {
     }
     @State private var showAllDays = false
     @State private var showSync = false
+    @State private var showLive = false
     @State private var showProfile = false
     @State private var showSleepDebt = false
     @State private var vital: VitalKind?
@@ -1012,6 +1025,17 @@ struct RootView: View {
         .onAppear(perform: applyLaunchArguments)
         .sheet(isPresented: $showSync) {
             SyncView(ring: ring, onSynced: refreshAfterSync, onReset: resetAndReload)
+        }
+        .sheet(isPresented: $showLive) {
+            NavigationStack {
+                RingLiveView().toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { showLive = false }.foregroundStyle(Obs.ink)
+                    }
+                }
+            }
+            .tint(Obs.ink)
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showProfile) { ProfileSettingsView(profile: s?.profile, onSaved: refreshDerivedData) }
         .sheet(isPresented: $showSleepDebt) { if let debt = s?.sleepDebt { SleepDebtDetail(debt: debt) } }
@@ -1387,6 +1411,7 @@ struct RootView: View {
                             }
                             ObsStat(label: "synced",
                                     value: s.device.flatMap { d in d.synced.map { "\($0) \(d.synced_hm ?? "")" } } ?? "–")
+                            LiveEntryRow { showLive = true }
                         }
                         if !deviceAlerts.isEmpty {
                             DisclosureGroup("Recording alerts (14 days)") {

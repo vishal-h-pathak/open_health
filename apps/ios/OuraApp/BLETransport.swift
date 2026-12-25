@@ -78,6 +78,15 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private var backgroundScanStarted = false
 
 
+    /// Signal strength of the open link, after `requestRSSI`. Read by the phone's radio;
+    /// nothing is sent to the ring's command channel.
+    var onRSSI: ((Int) -> Void)?
+    func requestRSSI() {
+        bleQueue.async { [self] in
+            if !closed, let peripheral, peripheral.state == .connected { peripheral.readRSSI() }
+        }
+    }
+
     private var notifyContinuation: AsyncStream<Data>.Continuation?
     // recreated per connect() so a reconnect gets a fresh, live stream — the previous
     // one is finished on disconnect, and a single lazy stream would stay terminated,
@@ -492,8 +501,14 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             historyFrames = 0
             historyBytes = 0
         }
-        dlog("recv", "\(v.count)B [\(characteristic.uuid.uuidString.prefix(8).lowercased())] \(v.hexString)")
+        if !Self.isLiveFrame(v) { dlog("recv", "\(v.count)B [\(characteristic.uuid.uuidString.prefix(8).lowercased())] \(v.hexString)") }
         deliver(v)
+    }
+
+    /// Live accelerometer samples (`0x33`) and heart beats (`0x2f … 0x28`), dozens a second.
+    static func isLiveFrame(_ data: Data) -> Bool {
+        let bytes = data.prefix(3).map { $0 }
+        return bytes.first == 0x33 || (bytes.count == 3 && bytes[0] == 0x2f && bytes[2] == 0x28)
     }
 
     /// Extended history data is `0x2f … 0x43`; legacy history packets use event
@@ -528,6 +543,11 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         let payload = historyBuffer
         historyBuffer.removeAll(keepingCapacity: true)
         deliver(payload)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard !closed, self.peripheral === peripheral, error == nil else { return }
+        onRSSI?(RSSI.intValue)
     }
 
     /// GATT write-with-response acknowledgement (or error) for the in-flight `write`.

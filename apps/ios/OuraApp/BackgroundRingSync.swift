@@ -238,7 +238,7 @@ final class BackgroundRingSync: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .locked: return "Unlock your iPhone and try again."
-            case .busy: return "A sync is already running. Try again later."
+            case .busy: return "A sync or live mode is already using your ring. Try again later."
             case .unpaired: return "Sync your ring in Oura Seam before you use this shortcut."
             case .failed: return "Sync failed. Keep the ring close and try again when Oura Seam is idle."
             case .interrupted: return "Sync stopped. Unlock your iPhone and return to Oura Seam to finish."
@@ -256,7 +256,7 @@ final class BackgroundRingSync: ObservableObject {
         try Task.checkCancellation()
         let ring = RingSync.shared
         try Self.checkShortcutAccess(unlocked: UIApplication.shared.isProtectedDataAvailable,
-                                     backgroundEnabled: enabled, busy: ring.busy || activeTask != nil || shortcutTask != nil,
+                                     backgroundEnabled: enabled, busy: ring.busy || RingLink.shared.user != nil || activeTask != nil || shortcutTask != nil,
                                      hasRing: ring.hasSavedPeripheral)
         let work = Task {
             try Task.checkCancellation()
