@@ -7,6 +7,8 @@
 
 use serde_json::json;
 
+mod live;
+
 uniffi::setup_scaffolding!();
 
 /// Build/version string — a trivial call to validate the FFI round-trip.
@@ -342,11 +344,22 @@ pub struct SyncReport {
 
 /// The ring's answer to a live battery request. Only `percent` is validated; the meaning
 /// of the two charging bytes is not, so they are reported raw.
-#[derive(uniffi::Record, Clone, Copy)]
+#[derive(uniffi::Record, Clone, Copy, Debug)]
 pub struct LiveBattery {
     pub percent: u8,
     pub charging_progress: u8,
     pub charging_recommended: u8,
+}
+
+impl LiveBattery {
+    /// `None` for a level the ring cannot have.
+    fn checked(b: oura_protocol::device::Battery) -> Option<Self> {
+        (b.percent <= 100).then_some(Self {
+            percent: b.percent,
+            charging_progress: b.charging_progress,
+            charging_recommended: b.charging_recommended,
+        })
+    }
 }
 
 /// Longest a sync waits for the live battery reply. The client's own quiet window
@@ -359,11 +372,7 @@ async fn read_live_battery<T: Transport>(client: &OuraClient<T>) -> Option<LiveB
         .await
         .ok()?
         .ok()?;
-    (b.percent <= 100).then_some(LiveBattery {
-        percent: b.percent,
-        charging_progress: b.charging_progress,
-        charging_recommended: b.charging_recommended,
-    })
+    LiveBattery::checked(b)
 }
 
 /// What a successful [`RingSession::pair`] installed.
@@ -483,6 +492,9 @@ pub struct RingSession {
     live_battery: Mutex<Option<LiveBattery>>,
     authenticated: AtomicBool,
     ring_serial: Mutex<Option<String>>,
+    live_control: live::LiveControl,
+    pending_restore: Mutex<Option<live::HeartRateBaseline>>,
+    pending_restored: AtomicBool,
 }
 
 /// Bridges oura-link's `Transport` onto the Swift writer + the inbound frame channel.
@@ -596,6 +608,9 @@ impl RingSession {
             live_battery: Mutex::new(None),
             authenticated: AtomicBool::new(false),
             ring_serial: Mutex::new(None),
+            live_control: live::LiveControl::new(),
+            pending_restore: Mutex::new(None),
+            pending_restored: AtomicBool::new(false),
         })
     }
 
@@ -761,6 +776,11 @@ impl RingSession {
         let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
         let info = client.firmware().await.ok();
         *self.ring_serial.lock().unwrap() = Some(serial.clone());
+        // A live session that lost its link left this for the next connection.
+        let pending = self.pending_restore.lock().unwrap().take();
+        if live::restore_pending(client.transport(), &serial, pending.as_ref()).await {
+            self.pending_restored.store(true, Ordering::Relaxed);
+        }
 
         // Mutex<Store> keeps the future Send across the drain's awaits (rusqlite's
         // Connection is !Sync), while still writing incrementally (no buffering).

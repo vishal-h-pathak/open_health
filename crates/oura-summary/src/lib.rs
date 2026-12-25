@@ -523,7 +523,7 @@ fn hm(unix_s: f64, tz: impl Into<OffsetHours>) -> String {
 /// Oura "SpO2 Simple" calibration → percent, clamped to the 85–100 display range.
 /// The quadratic itself is ecore's `spo2_simple_calculate` (see `oura_analysis`);
 /// these are the gen4/oreo coefficients (`a + b·r + c·r²`).
-fn spo2_pct(r: f64) -> f64 {
+pub fn spo2_pct(r: f64) -> f64 {
     oura_analysis::ported::spo2::spo2_simple(r, 105.2, -5.1, -13.4).clamp(85.0, 100.0)
 }
 

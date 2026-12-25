@@ -431,6 +431,22 @@ fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt16: FfiConverterPrimitive {
+    typealias FfiType = Int16
+    typealias SwiftType = Int16
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int16 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int16, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -611,6 +627,29 @@ public protocol RingSessionProtocol : AnyObject {
     func cancel(reason: String) 
     
     /**
+     * Save the history recorded since the last sync, over the live connection. A short
+     * incremental drain only: recovering a stale cursor is left to a full sync.
+     * Returns the number of new events.
+     */
+    func drainLive(dbPath: String) async throws  -> UInt32
+    
+    /**
+     * Restart the time limit.
+     */
+    func extendLive() 
+    
+    /**
+     * Authenticate and read the ring's state; with `stream`, then stream heart rate and
+     * the accelerometer for up to `limit_seconds`.
+     *
+     * `stop_live` ends it at any point and the ring is restored before this returns.
+     * `cancel` is only for a dead link: nothing can be restored over it, so the saved
+     * baseline stays with the app, which passes it as `pending` next time (or to a
+     * sync through `set_pending_restore`).
+     */
+    func live(keyHex: String, stream: Bool, limitSeconds: UInt32, pending: HeartRateBaseline?, listener: LiveListener) async throws  -> LiveReport
+    
+    /**
      * The battery level read during `sync`, kept even when the sync later fails.
      * `None` when authentication never succeeded or the ring did not answer.
      */
@@ -632,6 +671,11 @@ public protocol RingSessionProtocol : AnyObject {
     func pair(existingKeyHex: String?) async throws  -> PairReport
     
     /**
+     * True once `sync` has restored the state from `set_pending_restore`.
+     */
+    func pendingRestored()  -> Bool
+    
+    /**
      * Swift pushes each inbound BLE notification frame here.
      */
     func pushFrame(data: Data) 
@@ -640,6 +684,16 @@ public protocol RingSessionProtocol : AnyObject {
      * The serial `sync` stores events under, once it has read it.
      */
     func ringSerial()  -> String?
+    
+    /**
+     * Have the next `sync` restore this state after it authenticates.
+     */
+    func setPendingRestore(baseline: HeartRateBaseline) 
+    
+    /**
+     * End live mode cleanly: the ring is restored before `live` returns.
+     */
+    func stopLive() 
     
     /**
      * Authenticate, set up the app stream, and drain history events into the DB at
@@ -736,6 +790,63 @@ open func cancel(reason: String) {try! rustCall() {
 }
     
     /**
+     * Save the history recorded since the last sync, over the live connection. A short
+     * incremental drain only: recovering a stale cursor is left to a full sync.
+     * Returns the number of new events.
+     */
+open func drainLive(dbPath: String)async throws  -> UInt32 {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_oura_core_fn_method_ringsession_drain_live(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(dbPath)
+                )
+            },
+            pollFunc: ffi_oura_core_rust_future_poll_u32,
+            completeFunc: ffi_oura_core_rust_future_complete_u32,
+            freeFunc: ffi_oura_core_rust_future_free_u32,
+            liftFunc: FfiConverterUInt32.lift,
+            errorHandler: FfiConverterTypeSyncError.lift
+        )
+}
+    
+    /**
+     * Restart the time limit.
+     */
+open func extendLive() {try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_extend_live(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+    /**
+     * Authenticate and read the ring's state; with `stream`, then stream heart rate and
+     * the accelerometer for up to `limit_seconds`.
+     *
+     * `stop_live` ends it at any point and the ring is restored before this returns.
+     * `cancel` is only for a dead link: nothing can be restored over it, so the saved
+     * baseline stays with the app, which passes it as `pending` next time (or to a
+     * sync through `set_pending_restore`).
+     */
+open func live(keyHex: String, stream: Bool, limitSeconds: UInt32, pending: HeartRateBaseline?, listener: LiveListener)async throws  -> LiveReport {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_oura_core_fn_method_ringsession_live(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(keyHex),FfiConverterBool.lower(stream),FfiConverterUInt32.lower(limitSeconds),FfiConverterOptionTypeHeartRateBaseline.lower(pending),FfiConverterCallbackInterfaceLiveListener.lower(listener)
+                )
+            },
+            pollFunc: ffi_oura_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_oura_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_oura_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeLiveReport.lift,
+            errorHandler: FfiConverterTypeSyncError.lift
+        )
+}
+    
+    /**
      * The battery level read during `sync`, kept even when the sync later fails.
      * `None` when authentication never succeeded or the ring did not answer.
      */
@@ -777,6 +888,16 @@ open func pair(existingKeyHex: String?)async throws  -> PairReport {
 }
     
     /**
+     * True once `sync` has restored the state from `set_pending_restore`.
+     */
+open func pendingRestored() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_pending_restored(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Swift pushes each inbound BLE notification frame here.
      */
 open func pushFrame(data: Data) {try! rustCall() {
@@ -794,6 +915,25 @@ open func ringSerial() -> String? {
     uniffi_oura_core_fn_method_ringsession_ring_serial(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Have the next `sync` restore this state after it authenticates.
+     */
+open func setPendingRestore(baseline: HeartRateBaseline) {try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_set_pending_restore(self.uniffiClonePointer(),
+        FfiConverterTypeHeartRateBaseline.lower(baseline),$0
+    )
+}
+}
+    
+    /**
+     * End live mode cleanly: the ring is restored before `live` returns.
+     */
+open func stopLive() {try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_stop_live(self.uniffiClonePointer(),$0
+    )
+}
 }
     
     /**
@@ -877,6 +1017,218 @@ public func FfiConverterTypeRingSession_lower(_ value: RingSession) -> UnsafeMut
 
 
 /**
+ * Daytime heart-rate state of one ring, as it was before live mode changed it.
+ */
+public struct HeartRateBaseline {
+    public var serial: String
+    public var mode: UInt8
+    public var subscription: UInt8
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(serial: String, mode: UInt8, subscription: UInt8) {
+        self.serial = serial
+        self.mode = mode
+        self.subscription = subscription
+    }
+}
+
+
+
+extension HeartRateBaseline: Equatable, Hashable {
+    public static func ==(lhs: HeartRateBaseline, rhs: HeartRateBaseline) -> Bool {
+        if lhs.serial != rhs.serial {
+            return false
+        }
+        if lhs.mode != rhs.mode {
+            return false
+        }
+        if lhs.subscription != rhs.subscription {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+        hasher.combine(mode)
+        hasher.combine(subscription)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeHeartRateBaseline: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> HeartRateBaseline {
+        return
+            try HeartRateBaseline(
+                serial: FfiConverterString.read(from: &buf), 
+                mode: FfiConverterUInt8.read(from: &buf), 
+                subscription: FfiConverterUInt8.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: HeartRateBaseline, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.serial, into: &buf)
+        FfiConverterUInt8.write(value.mode, into: &buf)
+        FfiConverterUInt8.write(value.subscription, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHeartRateBaseline_lift(_ buf: RustBuffer) throws -> HeartRateBaseline {
+    return try FfiConverterTypeHeartRateBaseline.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeHeartRateBaseline_lower(_ value: HeartRateBaseline) -> RustBuffer {
+    return FfiConverterTypeHeartRateBaseline.lower(value)
+}
+
+
+/**
+ * The newest stored value of each kind, and the events of the last hour by type.
+ */
+public struct LatestRecorded {
+    /**
+     * From `sleep_temp_event`, the only skin-temperature series; night only.
+     */
+    public var skinTempC: RecordedValue?
+    public var beats: RecordedBeats?
+    public var wear: RecordedState?
+    public var state: RecordedState?
+    /**
+     * Seconds of motion in the last motion record.
+     */
+    public var motionSeconds: RecordedValue?
+    public var spo2Percent: RecordedValue?
+    /**
+     * The oxygen value was computed here from the ring's R ratio.
+     */
+    public var spo2Estimated: Bool
+    public var lastHour: [RecordedCount]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * From `sleep_temp_event`, the only skin-temperature series; night only.
+         */skinTempC: RecordedValue?, beats: RecordedBeats?, wear: RecordedState?, state: RecordedState?, 
+        /**
+         * Seconds of motion in the last motion record.
+         */motionSeconds: RecordedValue?, spo2Percent: RecordedValue?, 
+        /**
+         * The oxygen value was computed here from the ring's R ratio.
+         */spo2Estimated: Bool, lastHour: [RecordedCount]) {
+        self.skinTempC = skinTempC
+        self.beats = beats
+        self.wear = wear
+        self.state = state
+        self.motionSeconds = motionSeconds
+        self.spo2Percent = spo2Percent
+        self.spo2Estimated = spo2Estimated
+        self.lastHour = lastHour
+    }
+}
+
+
+
+extension LatestRecorded: Equatable, Hashable {
+    public static func ==(lhs: LatestRecorded, rhs: LatestRecorded) -> Bool {
+        if lhs.skinTempC != rhs.skinTempC {
+            return false
+        }
+        if lhs.beats != rhs.beats {
+            return false
+        }
+        if lhs.wear != rhs.wear {
+            return false
+        }
+        if lhs.state != rhs.state {
+            return false
+        }
+        if lhs.motionSeconds != rhs.motionSeconds {
+            return false
+        }
+        if lhs.spo2Percent != rhs.spo2Percent {
+            return false
+        }
+        if lhs.spo2Estimated != rhs.spo2Estimated {
+            return false
+        }
+        if lhs.lastHour != rhs.lastHour {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(skinTempC)
+        hasher.combine(beats)
+        hasher.combine(wear)
+        hasher.combine(state)
+        hasher.combine(motionSeconds)
+        hasher.combine(spo2Percent)
+        hasher.combine(spo2Estimated)
+        hasher.combine(lastHour)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLatestRecorded: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LatestRecorded {
+        return
+            try LatestRecorded(
+                skinTempC: FfiConverterOptionTypeRecordedValue.read(from: &buf), 
+                beats: FfiConverterOptionTypeRecordedBeats.read(from: &buf), 
+                wear: FfiConverterOptionTypeRecordedState.read(from: &buf), 
+                state: FfiConverterOptionTypeRecordedState.read(from: &buf), 
+                motionSeconds: FfiConverterOptionTypeRecordedValue.read(from: &buf), 
+                spo2Percent: FfiConverterOptionTypeRecordedValue.read(from: &buf), 
+                spo2Estimated: FfiConverterBool.read(from: &buf), 
+                lastHour: FfiConverterSequenceTypeRecordedCount.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LatestRecorded, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeRecordedValue.write(value.skinTempC, into: &buf)
+        FfiConverterOptionTypeRecordedBeats.write(value.beats, into: &buf)
+        FfiConverterOptionTypeRecordedState.write(value.wear, into: &buf)
+        FfiConverterOptionTypeRecordedState.write(value.state, into: &buf)
+        FfiConverterOptionTypeRecordedValue.write(value.motionSeconds, into: &buf)
+        FfiConverterOptionTypeRecordedValue.write(value.spo2Percent, into: &buf)
+        FfiConverterBool.write(value.spo2Estimated, into: &buf)
+        FfiConverterSequenceTypeRecordedCount.write(value.lastHour, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLatestRecorded_lift(_ buf: RustBuffer) throws -> LatestRecorded {
+    return try FfiConverterTypeLatestRecorded.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLatestRecorded_lower(_ value: LatestRecorded) -> RustBuffer {
+    return FfiConverterTypeLatestRecorded.lower(value)
+}
+
+
+/**
  * The ring's answer to a live battery request. Only `percent` is validated; the meaning
  * of the two charging bytes is not, so they are reported raw.
  */
@@ -951,6 +1303,78 @@ public func FfiConverterTypeLiveBattery_lift(_ buf: RustBuffer) throws -> LiveBa
 #endif
 public func FfiConverterTypeLiveBattery_lower(_ value: LiveBattery) -> RustBuffer {
     return FfiConverterTypeLiveBattery.lower(value)
+}
+
+
+public struct LiveReport {
+    public var end: LiveEnd
+    /**
+     * True when everything live mode changed was confirmed restored by the ring.
+     */
+    public var restored: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(end: LiveEnd, 
+        /**
+         * True when everything live mode changed was confirmed restored by the ring.
+         */restored: Bool) {
+        self.end = end
+        self.restored = restored
+    }
+}
+
+
+
+extension LiveReport: Equatable, Hashable {
+    public static func ==(lhs: LiveReport, rhs: LiveReport) -> Bool {
+        if lhs.end != rhs.end {
+            return false
+        }
+        if lhs.restored != rhs.restored {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(end)
+        hasher.combine(restored)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLiveReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LiveReport {
+        return
+            try LiveReport(
+                end: FfiConverterTypeLiveEnd.read(from: &buf), 
+                restored: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LiveReport, into buf: inout [UInt8]) {
+        FfiConverterTypeLiveEnd.write(value.end, into: &buf)
+        FfiConverterBool.write(value.restored, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveReport_lift(_ buf: RustBuffer) throws -> LiveReport {
+    return try FfiConverterTypeLiveReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveReport_lower(_ value: LiveReport) -> RustBuffer {
+    return FfiConverterTypeLiveReport.lower(value)
 }
 
 
@@ -1120,6 +1544,597 @@ public func FfiConverterTypeRecordedBattery_lower(_ value: RecordedBattery) -> R
 }
 
 
+public struct RecordedBeats {
+    public var ibiMs: UInt16
+    public var bpm: UInt16
+    /**
+     * Beats of that record the ring marked good, out of all of them.
+     */
+    public var good: UInt32
+    public var total: UInt32
+    public var unixS: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ibiMs: UInt16, bpm: UInt16, 
+        /**
+         * Beats of that record the ring marked good, out of all of them.
+         */good: UInt32, total: UInt32, unixS: Double) {
+        self.ibiMs = ibiMs
+        self.bpm = bpm
+        self.good = good
+        self.total = total
+        self.unixS = unixS
+    }
+}
+
+
+
+extension RecordedBeats: Equatable, Hashable {
+    public static func ==(lhs: RecordedBeats, rhs: RecordedBeats) -> Bool {
+        if lhs.ibiMs != rhs.ibiMs {
+            return false
+        }
+        if lhs.bpm != rhs.bpm {
+            return false
+        }
+        if lhs.good != rhs.good {
+            return false
+        }
+        if lhs.total != rhs.total {
+            return false
+        }
+        if lhs.unixS != rhs.unixS {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(ibiMs)
+        hasher.combine(bpm)
+        hasher.combine(good)
+        hasher.combine(total)
+        hasher.combine(unixS)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecordedBeats: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecordedBeats {
+        return
+            try RecordedBeats(
+                ibiMs: FfiConverterUInt16.read(from: &buf), 
+                bpm: FfiConverterUInt16.read(from: &buf), 
+                good: FfiConverterUInt32.read(from: &buf), 
+                total: FfiConverterUInt32.read(from: &buf), 
+                unixS: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecordedBeats, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.ibiMs, into: &buf)
+        FfiConverterUInt16.write(value.bpm, into: &buf)
+        FfiConverterUInt32.write(value.good, into: &buf)
+        FfiConverterUInt32.write(value.total, into: &buf)
+        FfiConverterDouble.write(value.unixS, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedBeats_lift(_ buf: RustBuffer) throws -> RecordedBeats {
+    return try FfiConverterTypeRecordedBeats.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedBeats_lower(_ value: RecordedBeats) -> RustBuffer {
+    return FfiConverterTypeRecordedBeats.lower(value)
+}
+
+
+public struct RecordedCount {
+    public var name: String
+    public var count: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, count: UInt32) {
+        self.name = name
+        self.count = count
+    }
+}
+
+
+
+extension RecordedCount: Equatable, Hashable {
+    public static func ==(lhs: RecordedCount, rhs: RecordedCount) -> Bool {
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.count != rhs.count {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(count)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecordedCount: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecordedCount {
+        return
+            try RecordedCount(
+                name: FfiConverterString.read(from: &buf), 
+                count: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecordedCount, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt32.write(value.count, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedCount_lift(_ buf: RustBuffer) throws -> RecordedCount {
+    return try FfiConverterTypeRecordedCount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedCount_lower(_ value: RecordedCount) -> RustBuffer {
+    return FfiConverterTypeRecordedCount.lower(value)
+}
+
+
+public struct RecordedState {
+    public var code: UInt8
+    /**
+     * The ring's own wording, often empty.
+     */
+    public var text: String
+    public var unixS: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(code: UInt8, 
+        /**
+         * The ring's own wording, often empty.
+         */text: String, unixS: Double) {
+        self.code = code
+        self.text = text
+        self.unixS = unixS
+    }
+}
+
+
+
+extension RecordedState: Equatable, Hashable {
+    public static func ==(lhs: RecordedState, rhs: RecordedState) -> Bool {
+        if lhs.code != rhs.code {
+            return false
+        }
+        if lhs.text != rhs.text {
+            return false
+        }
+        if lhs.unixS != rhs.unixS {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(code)
+        hasher.combine(text)
+        hasher.combine(unixS)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecordedState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecordedState {
+        return
+            try RecordedState(
+                code: FfiConverterUInt8.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                unixS: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecordedState, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.code, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterDouble.write(value.unixS, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedState_lift(_ buf: RustBuffer) throws -> RecordedState {
+    return try FfiConverterTypeRecordedState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedState_lower(_ value: RecordedState) -> RustBuffer {
+    return FfiConverterTypeRecordedState.lower(value)
+}
+
+
+public struct RecordedValue {
+    public var value: Double
+    public var unixS: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(value: Double, unixS: Double) {
+        self.value = value
+        self.unixS = unixS
+    }
+}
+
+
+
+extension RecordedValue: Equatable, Hashable {
+    public static func ==(lhs: RecordedValue, rhs: RecordedValue) -> Bool {
+        if lhs.value != rhs.value {
+            return false
+        }
+        if lhs.unixS != rhs.unixS {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(value)
+        hasher.combine(unixS)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecordedValue: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecordedValue {
+        return
+            try RecordedValue(
+                value: FfiConverterDouble.read(from: &buf), 
+                unixS: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecordedValue, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.value, into: &buf)
+        FfiConverterDouble.write(value.unixS, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedValue_lift(_ buf: RustBuffer) throws -> RecordedValue {
+    return try FfiConverterTypeRecordedValue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordedValue_lower(_ value: RecordedValue) -> RustBuffer {
+    return FfiConverterTypeRecordedValue.lower(value)
+}
+
+
+public struct RingCapability {
+    public var name: String
+    public var version: UInt8
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, version: UInt8) {
+        self.name = name
+        self.version = version
+    }
+}
+
+
+
+extension RingCapability: Equatable, Hashable {
+    public static func ==(lhs: RingCapability, rhs: RingCapability) -> Bool {
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.version != rhs.version {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(version)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRingCapability: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RingCapability {
+        return
+            try RingCapability(
+                name: FfiConverterString.read(from: &buf), 
+                version: FfiConverterUInt8.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RingCapability, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt8.write(value.version, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingCapability_lift(_ buf: RustBuffer) throws -> RingCapability {
+    return try FfiConverterTypeRingCapability.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingCapability_lower(_ value: RingCapability) -> RustBuffer {
+    return FfiConverterTypeRingCapability.lower(value)
+}
+
+
+/**
+ * One data feature's mode as the ring reports it. `mode` is `None` when the ring did
+ * not answer for that feature.
+ */
+public struct RingFeature {
+    public var name: String
+    public var mode: String?
+    public var state: String?
+    public var subscribed: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, mode: String?, state: String?, subscribed: Bool) {
+        self.name = name
+        self.mode = mode
+        self.state = state
+        self.subscribed = subscribed
+    }
+}
+
+
+
+extension RingFeature: Equatable, Hashable {
+    public static func ==(lhs: RingFeature, rhs: RingFeature) -> Bool {
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.mode != rhs.mode {
+            return false
+        }
+        if lhs.state != rhs.state {
+            return false
+        }
+        if lhs.subscribed != rhs.subscribed {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(mode)
+        hasher.combine(state)
+        hasher.combine(subscribed)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRingFeature: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RingFeature {
+        return
+            try RingFeature(
+                name: FfiConverterString.read(from: &buf), 
+                mode: FfiConverterOptionString.read(from: &buf), 
+                state: FfiConverterOptionString.read(from: &buf), 
+                subscribed: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RingFeature, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.mode, into: &buf)
+        FfiConverterOptionString.write(value.state, into: &buf)
+        FfiConverterBool.write(value.subscribed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingFeature_lift(_ buf: RustBuffer) throws -> RingFeature {
+    return try FfiConverterTypeRingFeature.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingFeature_lower(_ value: RingFeature) -> RustBuffer {
+    return FfiConverterTypeRingFeature.lower(value)
+}
+
+
+/**
+ * Read-only ring state, read once per connection.
+ */
+public struct RingInfo {
+    public var serial: String
+    public var hardware: String?
+    public var firmware: String?
+    public var apiVersion: String?
+    public var bootloader: String?
+    public var capabilities: [RingCapability]
+    public var features: [RingFeature]
+    /**
+     * The ring's last automatic values. It does not say when it measured them.
+     */
+    public var cachedBpm: UInt16?
+    public var cachedSpo2: UInt8?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(serial: String, hardware: String?, firmware: String?, apiVersion: String?, bootloader: String?, capabilities: [RingCapability], features: [RingFeature], 
+        /**
+         * The ring's last automatic values. It does not say when it measured them.
+         */cachedBpm: UInt16?, cachedSpo2: UInt8?) {
+        self.serial = serial
+        self.hardware = hardware
+        self.firmware = firmware
+        self.apiVersion = apiVersion
+        self.bootloader = bootloader
+        self.capabilities = capabilities
+        self.features = features
+        self.cachedBpm = cachedBpm
+        self.cachedSpo2 = cachedSpo2
+    }
+}
+
+
+
+extension RingInfo: Equatable, Hashable {
+    public static func ==(lhs: RingInfo, rhs: RingInfo) -> Bool {
+        if lhs.serial != rhs.serial {
+            return false
+        }
+        if lhs.hardware != rhs.hardware {
+            return false
+        }
+        if lhs.firmware != rhs.firmware {
+            return false
+        }
+        if lhs.apiVersion != rhs.apiVersion {
+            return false
+        }
+        if lhs.bootloader != rhs.bootloader {
+            return false
+        }
+        if lhs.capabilities != rhs.capabilities {
+            return false
+        }
+        if lhs.features != rhs.features {
+            return false
+        }
+        if lhs.cachedBpm != rhs.cachedBpm {
+            return false
+        }
+        if lhs.cachedSpo2 != rhs.cachedSpo2 {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+        hasher.combine(hardware)
+        hasher.combine(firmware)
+        hasher.combine(apiVersion)
+        hasher.combine(bootloader)
+        hasher.combine(capabilities)
+        hasher.combine(features)
+        hasher.combine(cachedBpm)
+        hasher.combine(cachedSpo2)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRingInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RingInfo {
+        return
+            try RingInfo(
+                serial: FfiConverterString.read(from: &buf), 
+                hardware: FfiConverterOptionString.read(from: &buf), 
+                firmware: FfiConverterOptionString.read(from: &buf), 
+                apiVersion: FfiConverterOptionString.read(from: &buf), 
+                bootloader: FfiConverterOptionString.read(from: &buf), 
+                capabilities: FfiConverterSequenceTypeRingCapability.read(from: &buf), 
+                features: FfiConverterSequenceTypeRingFeature.read(from: &buf), 
+                cachedBpm: FfiConverterOptionUInt16.read(from: &buf), 
+                cachedSpo2: FfiConverterOptionUInt8.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RingInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.serial, into: &buf)
+        FfiConverterOptionString.write(value.hardware, into: &buf)
+        FfiConverterOptionString.write(value.firmware, into: &buf)
+        FfiConverterOptionString.write(value.apiVersion, into: &buf)
+        FfiConverterOptionString.write(value.bootloader, into: &buf)
+        FfiConverterSequenceTypeRingCapability.write(value.capabilities, into: &buf)
+        FfiConverterSequenceTypeRingFeature.write(value.features, into: &buf)
+        FfiConverterOptionUInt16.write(value.cachedBpm, into: &buf)
+        FfiConverterOptionUInt8.write(value.cachedSpo2, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingInfo_lift(_ buf: RustBuffer) throws -> RingInfo {
+    return try FfiConverterTypeRingInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRingInfo_lower(_ value: RingInfo) -> RustBuffer {
+    return FfiConverterTypeRingInfo.lower(value)
+}
+
+
 public struct SyncReport {
     public var serial: String
     public var eventsSynced: UInt32
@@ -1200,6 +2215,266 @@ public func FfiConverterTypeSyncReport_lift(_ buf: RustBuffer) throws -> SyncRep
 public func FfiConverterTypeSyncReport_lower(_ value: SyncReport) -> RustBuffer {
     return FfiConverterTypeSyncReport.lower(value)
 }
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum LiveEnd {
+    
+    /**
+     * Only the ring state was requested.
+     */
+    case infoOnly
+    case stopped
+    case timeLimit
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLiveEnd: FfiConverterRustBuffer {
+    typealias SwiftType = LiveEnd
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LiveEnd {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .infoOnly
+        
+        case 2: return .stopped
+        
+        case 3: return .timeLimit
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LiveEnd, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .infoOnly:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .stopped:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .timeLimit:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveEnd_lift(_ buf: RustBuffer) throws -> LiveEnd {
+    return try FfiConverterTypeLiveEnd.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveEnd_lower(_ value: LiveEnd) -> RustBuffer {
+    return FfiConverterTypeLiveEnd.lower(value)
+}
+
+
+
+extension LiveEnd: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum LiveEvent {
+    
+    case info(info: RingInfo
+    )
+    case battery(battery: LiveBattery
+    )
+    /**
+     * One beat. `bpm` is set only when the ring marked the interval valid.
+     */
+    case beat(ibiMs: UInt16, bpm: UInt16?
+    )
+    /**
+     * The newest raw sample, with the spread of the vector length over the last
+     * quarter second in percent (0 = still).
+     */
+    case motion(x: Int16, y: Int16, z: Int16, spreadPercent: Double
+    )
+    case streamStarted(stream: LiveStream
+    )
+    case streamUnavailable(stream: LiveStream, reason: String
+    )
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLiveEvent: FfiConverterRustBuffer {
+    typealias SwiftType = LiveEvent
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LiveEvent {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .info(info: try FfiConverterTypeRingInfo.read(from: &buf)
+        )
+        
+        case 2: return .battery(battery: try FfiConverterTypeLiveBattery.read(from: &buf)
+        )
+        
+        case 3: return .beat(ibiMs: try FfiConverterUInt16.read(from: &buf), bpm: try FfiConverterOptionUInt16.read(from: &buf)
+        )
+        
+        case 4: return .motion(x: try FfiConverterInt16.read(from: &buf), y: try FfiConverterInt16.read(from: &buf), z: try FfiConverterInt16.read(from: &buf), spreadPercent: try FfiConverterDouble.read(from: &buf)
+        )
+        
+        case 5: return .streamStarted(stream: try FfiConverterTypeLiveStream.read(from: &buf)
+        )
+        
+        case 6: return .streamUnavailable(stream: try FfiConverterTypeLiveStream.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LiveEvent, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .info(info):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeRingInfo.write(info, into: &buf)
+            
+        
+        case let .battery(battery):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeLiveBattery.write(battery, into: &buf)
+            
+        
+        case let .beat(ibiMs,bpm):
+            writeInt(&buf, Int32(3))
+            FfiConverterUInt16.write(ibiMs, into: &buf)
+            FfiConverterOptionUInt16.write(bpm, into: &buf)
+            
+        
+        case let .motion(x,y,z,spreadPercent):
+            writeInt(&buf, Int32(4))
+            FfiConverterInt16.write(x, into: &buf)
+            FfiConverterInt16.write(y, into: &buf)
+            FfiConverterInt16.write(z, into: &buf)
+            FfiConverterDouble.write(spreadPercent, into: &buf)
+            
+        
+        case let .streamStarted(stream):
+            writeInt(&buf, Int32(5))
+            FfiConverterTypeLiveStream.write(stream, into: &buf)
+            
+        
+        case let .streamUnavailable(stream,reason):
+            writeInt(&buf, Int32(6))
+            FfiConverterTypeLiveStream.write(stream, into: &buf)
+            FfiConverterString.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveEvent_lift(_ buf: RustBuffer) throws -> LiveEvent {
+    return try FfiConverterTypeLiveEvent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveEvent_lower(_ value: LiveEvent) -> RustBuffer {
+    return FfiConverterTypeLiveEvent.lower(value)
+}
+
+
+
+extension LiveEvent: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum LiveStream {
+    
+    case heartRate
+    case accelerometer
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLiveStream: FfiConverterRustBuffer {
+    typealias SwiftType = LiveStream
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LiveStream {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .heartRate
+        
+        case 2: return .accelerometer
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LiveStream, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .heartRate:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .accelerometer:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveStream_lift(_ buf: RustBuffer) throws -> LiveStream {
+    return try FfiConverterTypeLiveStream.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLiveStream_lower(_ value: LiveStream) -> RustBuffer {
+    return FfiConverterTypeLiveStream.lower(value)
+}
+
+
+
+extension LiveStream: Equatable, Hashable {}
+
+
 
 
 public enum SyncError {
@@ -1399,6 +2674,165 @@ extension FfiConverterCallbackInterfaceBleWriter : FfiConverter {
 
 
 /**
+ * Swift implements this to receive live mode.
+ */
+public protocol LiveListener : AnyObject {
+    
+    func onEvent(event: LiveEvent) 
+    
+    /**
+     * Called before the ring is changed. Heart rate starts only if this returns true,
+     * so an app killed mid-stream can still restore the ring on its next connection.
+     */
+    func saveBaseline(baseline: HeartRateBaseline)  -> Bool
+    
+    /**
+     * The ring has confirmed the saved state; the saved baseline can be deleted.
+     */
+    func baselineRestored() 
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceLiveListener {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    static var vtable: UniffiVTableCallbackInterfaceLiveListener = UniffiVTableCallbackInterfaceLiveListener(
+        onEvent: { (
+            uniffiHandle: UInt64,
+            event: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceLiveListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onEvent(
+                     event: try FfiConverterTypeLiveEvent.lift(event)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        saveBaseline: { (
+            uniffiHandle: UInt64,
+            baseline: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceLiveListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.saveBaseline(
+                     baseline: try FfiConverterTypeHeartRateBaseline.lift(baseline)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        baselineRestored: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceLiveListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.baselineRestored(
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterCallbackInterfaceLiveListener.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface LiveListener: handle missing in uniffiFree")
+            }
+        }
+    )
+}
+
+private func uniffiCallbackInitLiveListener() {
+    uniffi_oura_core_fn_init_callback_vtable_livelistener(&UniffiCallbackInterfaceLiveListener.vtable)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceLiveListener {
+    fileprivate static var handleMap = UniffiHandleMap<LiveListener>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceLiveListener : FfiConverter {
+    typealias SwiftType = LiveListener
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+
+
+/**
  * Swift implements this to receive sync progress. `stage` is a short machine
  * tag ("auth" / "setup" / "sync"); during "sync", `bytes_left` is the ring's
  * own count of event bytes still to transfer (0 = unknown/finished) and
@@ -1507,6 +2941,54 @@ extension FfiConverterCallbackInterfaceSyncProgressListener : FfiConverter {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt8: FfiConverterRustBuffer {
+    typealias SwiftType = UInt8?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt8.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt8.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt16: FfiConverterRustBuffer {
+    typealias SwiftType = UInt16?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt16.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt16.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
     typealias SwiftType = UInt32?
 
@@ -1555,6 +3037,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeHeartRateBaseline: FfiConverterRustBuffer {
+    typealias SwiftType = HeartRateBaseline?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeHeartRateBaseline.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeHeartRateBaseline.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeLiveBattery: FfiConverterRustBuffer {
     typealias SwiftType = LiveBattery?
 
@@ -1571,6 +3077,78 @@ fileprivate struct FfiConverterOptionTypeLiveBattery: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeLiveBattery.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRecordedBeats: FfiConverterRustBuffer {
+    typealias SwiftType = RecordedBeats?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRecordedBeats.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRecordedBeats.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRecordedState: FfiConverterRustBuffer {
+    typealias SwiftType = RecordedState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRecordedState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRecordedState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRecordedValue: FfiConverterRustBuffer {
+    typealias SwiftType = RecordedValue?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRecordedValue.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRecordedValue.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -1646,6 +3224,81 @@ fileprivate struct FfiConverterSequenceTypeRecordedBattery: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeRecordedBattery.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRecordedCount: FfiConverterRustBuffer {
+    typealias SwiftType = [RecordedCount]
+
+    public static func write(_ value: [RecordedCount], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRecordedCount.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RecordedCount] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RecordedCount]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRecordedCount.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRingCapability: FfiConverterRustBuffer {
+    typealias SwiftType = [RingCapability]
+
+    public static func write(_ value: [RingCapability], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRingCapability.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RingCapability] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RingCapability]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRingCapability.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeRingFeature: FfiConverterRustBuffer {
+    typealias SwiftType = [RingFeature]
+
+    public static func write(_ value: [RingFeature], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRingFeature.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RingFeature] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RingFeature]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRingFeature.read(from: &buf))
         }
         return seq
     }
@@ -1803,6 +3456,18 @@ public func hourlyHrJson(dbPath: String, tzOffset: Int64, days: UInt32) -> Strin
 })
 }
 /**
+ * Read the newest recorded values of ring `serial`. Empty when there is no database.
+ */
+public func latestRecorded(dbPath: String, serial: String, nowUnix: Double) -> LatestRecorded {
+    return try!  FfiConverterTypeLatestRecorded.lift(try! rustCall() {
+    uniffi_oura_core_fn_func_latest_recorded(
+        FfiConverterString.lower(dbPath),
+        FfiConverterString.lower(serial),
+        FfiConverterDouble.lower(nowUnix),$0
+    )
+})
+}
+/**
  * A lightweight, model-free summary (device + data-health only) — kept as a fast
  * path / fallback. Returns `{ serials, device, event_counts, total_events, raw_events, decoded_events }`.
  */
@@ -1903,6 +3568,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_func_hourly_hr_json() != 21410) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_func_latest_recorded() != 46100) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_func_quick_summary_json() != 3685) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1924,16 +3592,34 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_method_ringsession_cancel() != 11635) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_method_ringsession_drain_live() != 39854) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_extend_live() != 62746) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_live() != 27572) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_method_ringsession_live_battery() != 16029) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_pair() != 40653) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_method_ringsession_pending_restored() != 18310) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_method_ringsession_push_frame() != 19557) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_ring_serial() != 50902) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_set_pending_restore() != 43232) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_stop_live() != 29594) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_sync() != 10321) {
@@ -1945,11 +3631,21 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_method_blewriter_write() != 56807) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_method_livelistener_on_event() != 45869) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_livelistener_save_baseline() != 21939) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_livelistener_baseline_restored() != 35406) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_method_syncprogresslistener_on_progress() != 32063) {
         return InitializationResult.apiChecksumMismatch
     }
 
     uniffiCallbackInitBleWriter()
+    uniffiCallbackInitLiveListener()
     uniffiCallbackInitSyncProgressListener()
     return InitializationResult.ok
 }()
