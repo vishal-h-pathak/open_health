@@ -214,6 +214,8 @@ struct ProfileSettingsView: View {
                     Text("Oura Seam requests sync at 00:00, 06:00, 12:00 and 18:00 local time. iOS can delay or skip a sync. After the first unlock, Oura Seam can use the pairing key while this iPhone is locked.")
                 }
 
+                RingSettingsSection()
+
                 Section {
                     Toggle("Write ring data to Apple Health", isOn: Binding(
                         get: { health.enabled },

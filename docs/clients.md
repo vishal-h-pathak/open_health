@@ -158,6 +158,7 @@ These are iPhone only.
 - The narrowed Apple Health export described above. Android keeps its earlier export.
 - The Live screen: streamed heart rate and motion, the ring's feature modes, and the newest recorded values.
   The core code is shared (`crates/oura-core/src/live.rs`), but the Android bindings are not regenerated.
+- The overnight blood oxygen switch (`crates/oura-core/src/oxygen.rs`), for the same reason.
 
 ### Sleep and readiness in this iPhone fork
 

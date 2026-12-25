@@ -42,6 +42,16 @@ discharge analysis. On `live_stop`, `sync_ok` means the ring confirmed that it i
 it did not, a `live_restore` row follows when the reconnect managed it. A `live_start` without a
 `live_stop` means the app was killed.
 
+## Overnight blood oxygen
+
+The switch is in the profile, under **Ring settings**. Each tap sends one command that sets the ring's
+SpO2 mode to automatic or off, then reads it back. A sync only reads the mode. If the ring reports
+something else than you chose, the profile says so and changes nothing. The commands are listed at the
+top of `crates/oura-core/src/oxygen.rs`.
+
+`battery_log.csv` gets a `spo2_on` or `spo2_off` row, where `sync_ok` means the ring confirmed the
+change. Compare nights before and after that row to see what it costs.
+
 ## One-time setup on the Mac
 
 - Xcode, signed in under Settings > Apple Accounts with the Apple ID that owns the Personal Team.

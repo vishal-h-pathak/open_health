@@ -43,6 +43,7 @@ use oura_store::storage::Store;
 use tokio::sync::{broadcast::error::RecvError, watch};
 use tokio::time::Instant;
 
+use crate::oxygen::OxygenMode;
 use crate::{
     clock_rows, drain_into_store, parse_key, read_live_battery, storage_failure, FfiTransport,
     LiveBattery, RingSession, SyncError, SyncProgressListener,
@@ -120,6 +121,8 @@ pub struct RingInfo {
     /// The ring's last automatic values. It does not say when it measured them.
     pub cached_bpm: Option<u16>,
     pub cached_spo2: Option<u8>,
+    /// Whether the ring measures blood oxygen by itself; `None` when it did not say.
+    pub oxygen_mode: Option<OxygenMode>,
 }
 
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,10 +193,10 @@ pub(crate) struct Timing {
     burst: Duration,
     battery: Duration,
     motion: Duration,
-    reply: Duration,
+    pub(crate) reply: Duration,
     retry: Duration,
     /// Everything before streaming, including a leftover restore.
-    prepare: Duration,
+    pub(crate) prepare: Duration,
     /// One deadline for all restore writes, checks and retries. With the closing battery
     /// read (2 s) and the wait for a drain (1 s) it stays below the app's 20 s stop limit.
     restore: Duration,
@@ -250,7 +253,7 @@ impl LiveControl {
 
 /// One request with a bounded wait. Safe while the ring is streaming, where the
 /// client's quiet window would never elapse.
-async fn ask<T: Transport>(
+pub(crate) async fn ask<T: Transport>(
     transport: &T,
     request: &[u8],
     wait: Duration,
@@ -265,7 +268,11 @@ async fn ask<T: Transport>(
 }
 
 /// Read-only. `id` is always one of `protocol::CAPTURE_FEATURES`.
-async fn feature_status<T: Transport>(transport: &T, id: u8, wait: Duration) -> Option<FeatureStatus> {
+pub(crate) async fn feature_status<T: Transport>(
+    transport: &T,
+    id: u8,
+    wait: Duration,
+) -> Option<FeatureStatus> {
     let p = ask(transport, &protocol::req_feature_status(id), wait, |p| {
         // `00` is "unsupported", `2f` is "not authenticated".
         parse_status(p, id).is_some() || matches!(p.ext_tag(), Some(0x00) | Some(0x2f))
@@ -389,7 +396,7 @@ async fn restore<T: Transport>(
 }
 
 /// Result codes as named by open_oura's CLI for the feature commands.
-fn result_reason(code: Option<u8>) -> String {
+pub(crate) fn result_reason(code: Option<u8>) -> String {
     match code {
         Some(1) => "this ring does not support it".into(),
         Some(2) => "the ring says it is not available now".into(),
@@ -610,8 +617,12 @@ async fn read_info<T: Transport>(client: &OuraClient<T>, serial: String, timing:
     let hardware = client.hardware_id().await.ok();
     let capabilities = client.capabilities().await.unwrap_or_default();
     let mut features = Vec::new();
+    let mut oxygen_mode = None;
     for (id, name) in protocol::CAPTURE_FEATURES {
         let status = feature_status(client.transport(), id, timing.reply).await;
+        if id == feature::SPO2 {
+            oxygen_mode = status.map(|s| OxygenMode::from_raw(s.mode));
+        }
         features.push(RingFeature {
             name: name.into(),
             mode: status.map(|s| mode_name(s.mode)),
@@ -634,6 +645,7 @@ async fn read_info<T: Transport>(client: &OuraClient<T>, serial: String, timing:
         features,
         cached_bpm: hr.bpm,
         cached_spo2: oxygen.spo2_percent.filter(|p| (70..=100).contains(p)),
+        oxygen_mode,
     }
 }
 

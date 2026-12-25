@@ -537,7 +537,6 @@ final class RingSync: ObservableObject {
         return out
     }
 
-    static let liveModeActive = "Live mode is using your ring. Stop it, then try again."
     private static let preferredPeripheralKey = "ring.peripheral-uuid"
 
     var preferredPeripheralID: UUID? {
@@ -590,7 +589,7 @@ final class RingSync: ObservableObject {
             return nil
         }
         guard WorkCoordinator.shared.available else { status = "paused — open the app to pair"; return nil }
-        guard RingLink.shared.claim(.sync) else { status = Self.liveModeActive; return nil }
+        guard RingLink.shared.claim(.sync) else { status = RingLink.shared.busyText; return nil }
         connectionIssue = nil
         lastReport = nil
         busy = true
@@ -665,6 +664,7 @@ final class RingSync: ObservableObject {
             let adoption = adopt(report.keyHex)
             BatteryMonitor.shared.reset()
             PendingRestores().clear(report.serial) // a factory reset cleared this ring's settings
+            OvernightOxygen.shared.forgetReport()
             rememberSerial(report.serial)
             rememberPeripheral(t.connectedPeripheralID)
             switch adoption {
@@ -767,8 +767,8 @@ final class RingSync: ObservableObject {
         guard background || WorkCoordinator.shared.available else { status = "Sync paused. Open the app to resume."; return nil }
         // Skipped, not queued: the next scheduled or foreground sync picks up the same data.
         guard RingLink.shared.claim(.sync) else {
-            dlog("sync", "skipped: live mode is using the ring")
-            if !background { status = Self.liveModeActive }
+            dlog("sync", "skipped: the ring is in use")
+            if !background { status = RingLink.shared.busyText }
             return nil
         }
         busy = true
@@ -906,6 +906,7 @@ final class RingSync: ObservableObject {
                 }
                 if let serial = s.ringSerial(), serial != "unknown" { sessionSerial = serial }
                 if let reading = s.liveBattery() { liveBattery = reading }
+                if let mode = s.oxygenMode() { OvernightOxygen.shared.ringReported(mode) }
                 if let remaining = s.restoreOutcome() { PendingRestores().update(remaining) }
             }
             UserDefaults.standard.set(true, forKey: Self.syncIncompleteKey)

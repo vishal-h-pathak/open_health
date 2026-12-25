@@ -266,7 +266,8 @@ final class HealthExport: ObservableObject {
         let wantedIDs = Set(samples.compactMap(Self.syncID))
         let stale = Self.staleSamples(ours, wantedIDs: wantedIDs, summary: summary)
         if wantedIDs.isEmpty, stale.isEmpty {
-            DispatchQueue.main.async { self.status = "Nothing to export. Check Apple Health permissions for Oura Seam." }
+            let text = Self.emptyStatus(summary, allAllowed: Self.shareTypes.allSatisfy(canShare))
+            DispatchQueue.main.async { self.status = text }
             return
         }
         let freshSamples = Self.samplesToSave(samples, existing: ours)
@@ -297,6 +298,14 @@ final class HealthExport: ObservableObject {
                 dlog("health", self.status)
             }
         }
+    }
+
+    /// What to say when an export had nothing to write or remove.
+    static func emptyStatus(_ summary: Summary, allAllowed: Bool) -> String {
+        guard allAllowed else { return "Nothing to export. Check Apple Health permissions for Oura Seam." }
+        let held = summary.nights.filter { $0.sleep_export == "hold" }.count
+        guard held > 0 else { return "Nothing to export yet." }
+        return "Nothing to export yet. \(held) \(held == 1 ? "period" : "periods") held: not confirmed as sleep."
     }
 
     private func saveSamples(_ samples: [HKObject]) -> Error? {
