@@ -613,6 +613,11 @@ extension Summary {
         var incompleteDays = Set<String>()
         for n in nights where !n.isRest {
             guard let day = wakeYmd(n) else { continue }
+            // Short estimates do not count toward the day. A held night leaves it unknown.
+            if let verdict = n.sleep_export, verdict != "sleep" {
+                if verdict == "hold", n.durationS >= 3 * 3600 { incompleteDays.insert(day) }
+                continue
+            }
             guard n.stagingComplete else { incompleteDays.insert(day); continue }
             let actual = Double(Sleep.asleepS(n.analysisStages,
                                               inBedS: n.durationS))

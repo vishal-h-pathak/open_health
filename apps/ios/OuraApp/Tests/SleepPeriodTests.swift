@@ -40,6 +40,19 @@ final class SleepPeriodTests: XCTestCase {
         XCTAssertNil(summary.stagedSleepDebt())
     }
 
+    func testShortEstimatesStayOutOfSleepDebt() {
+        func judged(_ kind: String, _ start: String, _ hours: Double, _ verdict: String) -> NightRow {
+            var row = period(kind, start, hours)
+            row.sleep_export = verdict
+            return row
+        }
+        let main = judged("main", "01:00", 4, "sleep")
+        let short = [judged("nap", "14:00", 0.5, "remove"), judged("other", "22:30", 1, "hold")]
+        XCTAssertEqual(Summary(nights: [main] + short).stagedSleepDebt()?.days.last?.total_sleep_min, 240)
+        // An uncertain night leaves the day unknown.
+        XCTAssertNil(Summary(nights: [main, judged("nap", "14:00", 3.5, "hold")]).stagedSleepDebt())
+    }
+
     func testRestOnlyDayRemainsVisibleWithoutMainSleep() {
         let summary = Summary(nights: [period("rest", "14:00", 0.1)])
         XCTAssertNil(summary.night(forDay: day))

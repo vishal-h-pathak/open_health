@@ -3,6 +3,19 @@ import SQLite3
 import XCTest
 @testable import OuraApp
 
+private extension NightRow {
+    /// With the core's verdict that this is sleep and everything may be written.
+    var credible: NightRow { judged("sleep", vitals: true) }
+
+    func judged(_ export: String?, vitals: Bool = false, recovery: Bool? = nil) -> NightRow {
+        var row = self
+        row.sleep_export = export
+        row.export_vitals = vitals
+        row.export_recovery = recovery ?? vitals
+        return row
+    }
+}
+
 /// Constructs samples only: no HealthKit permissions, queries, saves or deletes.
 final class HealthExportTests: XCTestCase {
     func testPhoneSummaryProducesSleepAndOxygenSamplesWithoutTorch() throws {
@@ -69,16 +82,20 @@ final class HealthExportTests: XCTestCase {
         XCTAssertFalse(row.hasHypnogram)
         XCTAssertTrue(row.stageMessage.contains("Heartbeat intervals"))
         XCTAssertEqual(row.signal_gaps_s?.beats, 28_800)
-        XCTAssertEqual(HealthExport.buildSamples(missing, types: [sleep]).count, 1)
+        // No pulse means no proof that the ring was worn. Nothing is written or deleted.
+        XCTAssertEqual(row.sleep_kind, "rest")
+        XCTAssertEqual(row.sleep_export, "hold")
+        XCTAssertTrue(HealthExport.buildSamples(missing, types: HealthExport.shareTypes).isEmpty)
+        XCTAssertTrue(HealthExport.staleSamples(samples, wantedIDs: [], summary: missing).isEmpty)
     }
 
     func testPartialGridKeepsUnknownEdgesAndLegacyChartPointsUseTheFullWindow() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
         let start = 1_800_000_000.0
-        var night = NightRow(start_ds: 100, start_unix: Int64(start), end_unix: Int64(start) + 12_000)
+        var night = NightRow(start_ds: 100, start_unix: Int64(start), end_unix: Int64(start) + 600).credible
         night.stages_full = [1, 2, 0, 3]
         night.stages_t0_unix = start + 300
-        XCTAssertEqual(night.stageSpan, [0.025, 0.035])
+        XCTAssertEqual(night.stageSpan, [0.5, 0.7])
         XCTAssertFalse(night.stagingComplete)
         let partial = HealthExport.buildSamples(Summary(nights: [night]), types: [sleep])
             .compactMap { $0 as? HKCategorySample }.dropFirst()
@@ -87,26 +104,26 @@ final class HealthExportTests: XCTestCase {
         night.stages_t0_unix = nil
         night.stages_full = [1, 2]
         XCTAssertFalse(night.stagingComplete)
-        XCTAssertEqual(night.stageSpan, [0, 0.005])
+        XCTAssertEqual(night.stageSpan, [0, 0.1])
         night.stages = night.stages_full
         night.stages_full = nil
         XCTAssertTrue(night.stagingComplete)
         XCTAssertEqual(night.stageSpan, [0, 1])
         let legacy = HealthExport.buildSamples(Summary(nights: [night]), types: [sleep])
-        XCTAssertEqual((legacy.last as? HKCategorySample)?.endDate.timeIntervalSince1970, start + 12_000)
+        XCTAssertEqual((legacy.last as? HKCategorySample)?.endDate.timeIntervalSince1970, start + 600)
     }
 
     func testClockCorrectionMovesOnlyTheSameRecordingAndKeepsItsIdentifiers() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_014_400)
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800).credible
         night.captured_unix = 1_800_100_000
-        night.stages_full = Array(repeating: 2, count: 480)
+        night.stages_full = Array(repeating: 2, count: 60)
         func samples(_ row: NightRow) -> [HKObject] {
             HealthExport.buildSamples(Summary(nights: [row]), types: [sleep])
         }
         let saved = samples(night)
         night.start_unix = 1_799_964_000
-        night.end_unix = 1_799_978_400
+        night.end_unix = 1_799_965_800
         let wanted = samples(night)
         let changed = HealthExport.samplesToSave(wanted, existing: saved)
         XCTAssertEqual(changed.count, 2)
@@ -123,9 +140,8 @@ final class HealthExportTests: XCTestCase {
 
     func testHealthIncludesNapsAndOtherSleepButSkipsRest() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        var nap = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800)
+        var nap = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800).credible
         nap.sleep_kind = "nap"
-        nap.staging_source = "ring"
         nap.stages_full = Array(repeating: 2, count: 60)
         var rest = nap
         rest.sleep_kind = "rest"
@@ -143,29 +159,28 @@ final class HealthExportTests: XCTestCase {
 
     func testEstimatedStagesExtendBedTimeAndCorrectIntervalsOnce() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        var night = NightRow(start_ds: 100, start_unix: 1_800_000_005, end_unix: 1_800_011_995)
-        func hours(_ codes: Int...) -> [Int] { codes.flatMap { Array(repeating: $0, count: 100) } }
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_005, end_unix: 1_800_000_115).credible
         let first = Summary(nights: [night])
         let previous = HealthExport.exportFingerprint(first, types: [sleep])
         let bed = HealthExport.buildSamples(first, types: [sleep])
         XCTAssertEqual(bed.count, 1)
 
-        night.stages_full = hours(1, 2, 3, 4)
+        night.stages_full = [1, 2, 3, 4]
         night.staging_source = "xgb"
         night.stages_t0_unix = 1_800_000_000
         night.staging_complete = true
-        XCTAssertEqual(night.analysisStages, hours(1, 2, 3, 4))
+        XCTAssertEqual(night.analysisStages, [1, 2, 3, 4])
         let summary = Summary(nights: [night])
         let delta = HealthExport.backgroundChanges(summary, previous: previous, types: [sleep])
         let stages = HealthExport.buildSamples(delta, types: [sleep]).compactMap { $0 as? HKCategorySample }
         let values: [HKCategoryValueSleepAnalysis] = [.inBed, .asleepDeep, .asleepCore, .asleepREM, .awake]
         XCTAssertEqual(stages.map(\.value), values.map(\.rawValue))
-        XCTAssertEqual(stages.dropFirst().map { $0.startDate.timeIntervalSince1970 - 1_800_000_000 }, [5, 3000, 6000, 9000])
-        XCTAssertEqual(stages.dropFirst().map { $0.endDate.timeIntervalSince1970 - 1_800_000_000 }, [3000, 6000, 9000, 11_995])
+        XCTAssertEqual(stages.dropFirst().map { $0.startDate.timeIntervalSince1970 - 1_800_000_000 }, [5, 30, 60, 90])
+        XCTAssertEqual(stages.dropFirst().map { $0.endDate.timeIntervalSince1970 - 1_800_000_000 }, [30, 60, 90, 115])
         XCTAssertEqual(HealthExport.samplesToSave(stages, existing: bed).count, 4)
         XCTAssertTrue(HealthExport.buildSamples(summary, types: []).isEmpty)
 
-        night.stages_full = hours(2, 1, 3, 4)
+        night.stages_full = [2, 1, 3, 4]
         let corrected = Summary(nights: [night])
         XCTAssertNotEqual(HealthExport.fingerprint(summary), HealthExport.fingerprint(corrected))
         let staged = HealthExport.exportFingerprint(summary, types: [sleep])
@@ -181,7 +196,7 @@ final class HealthExportTests: XCTestCase {
     func testOnlyDirectOxygenPacketsCreatePercentSamplesWithPermission() throws {
         let oxygen = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .oxygenSaturation))
         XCTAssertTrue(HealthExport.shareTypes.contains(oxygen))
-        var night = NightRow(start_ds: 100, start_unix: 1_799_990_000, end_unix: 1_800_004_400, spo2_mean: 98)
+        var night = NightRow(start_ds: 100, spo2_mean: 98).credible
         let first = Summary(nights: [night])
         XCTAssertTrue(HealthExport.buildSamples(first, types: [oxygen]).isEmpty)
         let previous = HealthExport.exportFingerprint(first, types: [oxygen])
@@ -220,7 +235,7 @@ final class HealthExportTests: XCTestCase {
     }
 
     func testRingRmssdIsNeverExportedAsSdnn() {
-        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
+        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00").credible
         night.hrv_ms = 72
         night.rhr = 50
         let samples = HealthExport.heartSamples(night, canShare: { _ in true })
@@ -271,12 +286,12 @@ final class HealthExportTests: XCTestCase {
 
     func testBackgroundChangesExcludeSavedNightsAndKeepTheDevice() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        let night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
+        let night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00").credible
         let saved = Summary(nights: [night])
         let fingerprint = HealthExport.exportFingerprint(saved, types: [sleep])
         var next = saved
         next.device = Device(firmware: "2.1.20")
-        next.nights.append(NightRow(ymd: "2026-10-11", start_ds: 900_000, start: "23:00", end: "07:00"))
+        next.nights.append(NightRow(ymd: "2026-10-11", start_ds: 900_000, start: "23:00", end: "07:00").credible)
         let delta = HealthExport.backgroundChanges(next, previous: fingerprint, types: [sleep])
         XCTAssertEqual(delta.nights.map(\.start_ds), [900_000])
         XCTAssertEqual(HealthExport.buildSamples(delta, types: [sleep]).first?.device?.firmwareVersion, "2.1.20")
@@ -288,7 +303,7 @@ final class HealthExportTests: XCTestCase {
     func testNewPermissionExportsUnchangedDataOnlyForAllowedTypes() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
         let rhr = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .restingHeartRate))
-        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
+        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00").credible
         night.rhr = 50
         let summary = Summary(nights: [night])
         let previous = HealthExport.exportFingerprint(summary, types: [sleep])
@@ -323,26 +338,26 @@ final class HealthExportTests: XCTestCase {
     func testHeartRateStaysInsideRecordedSleepPeriods() throws {
         let heart = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .heartRate))
         let start = 1_800_000_000.0
-        var night = NightRow(start_ds: 100, start_unix: Int64(start), end_unix: Int64(start) + 10_800)
-        night.series_t = NightTimedSeries(hr: (0..<6).map { [start + Double($0) * 2160, 55] })
+        var night = NightRow(start_ds: 100, start_unix: Int64(start), end_unix: Int64(start) + 1800).credible
+        night.series_t = NightTimedSeries(hr: (0..<6).map { [start + Double($0) * 360, 55] })
         var nap = night
         nap.sleep_kind = "nap"
         nap.start_ds = 40_000
         nap.start_unix = Int64(start) + 20_000
-        nap.end_unix = Int64(start) + 30_800
-        nap.series_t = NightTimedSeries(hr: (0..<6).map { [start + 20_000 + Double($0) * 2160, 55] })
+        nap.end_unix = Int64(start) + 21_800
+        nap.series_t = NightTimedSeries(hr: (0..<6).map { [start + 20_000 + Double($0) * 360, 55] })
         var rest = nap
         rest.sleep_kind = "rest"
         rest.start_ds = 90_000
         rest.start_unix = Int64(start) + 40_000
-        rest.end_unix = Int64(start) + 50_800
+        rest.end_unix = Int64(start) + 41_800
 
         let periods = HealthExport.recordedSleepPeriods([night, nap, rest])
         XCTAssertEqual(periods.map { $0.start.timeIntervalSince1970 - start }, [0, 20_000])
         func inside(_ offset: Double) -> Bool {
             HealthExport.isDuringSleep(Date(timeIntervalSince1970: start + offset), periods: periods)
         }
-        XCTAssertEqual([-1, 0, 900, 10_800, 10_801, 15_000, 20_900, 40_900].map(inside),
+        XCTAssertEqual([-1, 0, 900, 1800, 1801, 10_000, 20_900, 40_900].map(inside),
                        [false, true, true, true, false, false, true, false])
         XCTAssertFalse(HealthExport.isDuringSleep(Date(timeIntervalSince1970: start), periods: []))
 
@@ -354,13 +369,13 @@ final class HealthExportTests: XCTestCase {
     }
 
     func testEverySampleCarriesTheRingDeviceAndOrigin() throws {
-        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_010_800)
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800).credible
         night.hrv_ms = 72
         night.rhr = 50
         night.series_t = NightTimedSeries(hr: [[1_800_000_000, 60], [1_800_000_300, 58], [1_800_000_600, 56]])
         night.spo2_packets = [OxygenPacket(ring_ds: 120, captured_unix: 1_800_000_500,
                                            unix: 1_800_000_100, percent: 97)]
-        night.stages_full = Array(repeating: 2, count: 360)
+        night.stages_full = Array(repeating: 2, count: 60)
         night.staging_source = "ring"
         var summary = Summary(nights: [night])
         summary.device = Device(firmware: "2.1.20")
@@ -382,8 +397,8 @@ final class HealthExportTests: XCTestCase {
 
     func testStagesEstimatedOnThePhoneAreMarkedAndReplacedByRingStages() throws {
         let sleep = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_010_800)
-        night.stages_full = Array(repeating: 2, count: 360)
+        var night = NightRow(start_ds: 100, start_unix: 1_800_000_000, end_unix: 1_800_001_800).credible
+        night.stages_full = Array(repeating: 2, count: 60)
         night.staging_source = "xgb"
         func origins(_ samples: [HKObject]) -> [String?] {
             samples.map { $0.metadata?[HealthExport.originKey] as? String }
@@ -407,7 +422,7 @@ final class HealthExportTests: XCTestCase {
 
     func testIncompleteSummaryCannotRemoveSavedSleepStages() throws {
         let type = try XCTUnwrap(HKObjectType.categoryType(forIdentifier: .sleepAnalysis))
-        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00")
+        var night = NightRow(ymd: "2026-10-10", start_ds: 100, start: "23:00", end: "07:00").credible
         night.stages = [1, 2]
         let saved = HealthExport.buildSamples(Summary(nights: [night]), types: [type])
         XCTAssertEqual(saved.count, 3)
@@ -435,7 +450,7 @@ final class HealthExportTests: XCTestCase {
     }
 
     private func night(start: Double, hours: Double, rawStart: Int64 = 100) -> NightRow {
-        var row = NightRow(start_ds: rawStart, start_unix: Int64(start), end_unix: Int64(start + hours * 3600))
+        var row = NightRow(start_ds: rawStart, start_unix: Int64(start), end_unix: Int64(start + hours * 3600)).credible
         row.raw_start_ds = rawStart
         row.raw_end_ds = rawStart + Int64(hours * 36_000)
         row.captured_unix = 1_800_100_000
@@ -472,18 +487,19 @@ final class HealthExportTests: XCTestCase {
     }
 
     func testRestPeriodsWriteNothing() {
-        var rest = full(night(start: 1_800_000_000, hours: 1), hr: [0, 300], rhr: 50, hrv: 70)
+        var rest = full(night(start: 1_800_000_000, hours: 4), hr: [0, 300], rhr: 50, hrv: 70)
+        XCTAssertFalse(HealthExport.buildSamples(Summary(nights: [rest]), types: HealthExport.shareTypes).isEmpty)
         rest.sleep_kind = "rest"
         XCTAssertTrue(HealthExport.buildSamples(Summary(nights: [rest]), types: HealthExport.shareTypes).isEmpty)
         XCTAssertTrue(HealthExport.heartSamples(rest, canShare: { _ in true }).isEmpty)
     }
 
-    func testRestingHeartRateIsMainSleepOnlyAndHrvCoversEveryLongSleep() throws {
+    func testRestingHeartRateIsMainSleepOnlyAndHrvCoversEverySleep() throws {
         let rhr = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .restingHeartRate))
         var types: Set<HKSampleType> = [rhr]
         if let hrv = HealthExport.ringHRVType { types.insert(hrv) }
         let rows = ["main", "nap", "other", "rest"].enumerated().map { index, kind in
-            var row = full(night(start: 1_800_000_000 + Double(index) * 20_000, hours: 3,
+            var row = full(night(start: 1_800_000_000 + Double(index) * 20_000, hours: 1,
                                  rawStart: Int64(index + 1) * 100_000), hr: [], rhr: 50, hrv: 70)
             row.sleep_kind = kind
             return row
@@ -503,12 +519,12 @@ final class HealthExportTests: XCTestCase {
     }
 
     func testMovedRecordingLeavesNoDuplicates() {
-        let original = full(night(start: 1_800_000_000, hours: 4), hr: [900, 1200], rhr: 50, hrv: 70)
+        let original = full(night(start: 1_800_000_000, hours: 2), hr: [900, 1200], rhr: 50, hrv: 70)
         let saved = reconcile([], original).stored
 
         // A partial sync moves the ring's own start, so every identifier changes.
         // The new recording time and packet identity are later than the old ones.
-        var shifted = full(night(start: 1_800_000_600, hours: 4, rawStart: 6_100), hr: [900, 1200], rhr: 50, hrv: 70)
+        var shifted = full(night(start: 1_800_000_600, hours: 2, rawStart: 6_100), hr: [900, 1200], rhr: 50, hrv: 70)
         shifted.captured_unix = 1_800_186_400
         shifted.spo2_packets = [OxygenPacket(ring_ds: 6_700, captured_unix: 1_800_000_900,
                                              unix: 1_800_001_200, percent: 97)]
@@ -699,126 +715,124 @@ final class HealthExportTests: XCTestCase {
         }
     }
 
-    // MARK: credible sleep
+    // MARK: verdicts
 
-    /// A short still period as older versions saved it: called main, stages scored here.
-    private func desk(_ kind: String = "main", hours: Double = 38.0 / 60) -> NightRow {
-        var row = full(night(start: 1_800_000_000, hours: hours), hr: [300, 900], rhr: 70, hrv: 48)
-        row.sleep_kind = kind
+    private func desk() -> NightRow {
+        var row = full(night(start: 1_800_000_000, hours: 38.0 / 60), hr: [300, 900], rhr: 70, hrv: 48)
         row.staging_source = "xgb"
+        row.sleep_kind = "main"
         return row
     }
 
-    /// Every sample the version before the credible sleep rule wrote for a short period.
-    private func previouslyExported(_ row: NightRow) -> [HKObject] {
-        // A long copy passes the rule and has the same identifiers and recording.
-        var long = row
-        long.start_unix = (row.end_unix ?? 0) - 4 * 3600
-        long.declared_ds = 4 * 36_000
-        long.staging_source = "ring"
-        return HealthExport.buildSamples(Summary(nights: [long]), types: HealthExport.shareTypes)
+    private func samples(_ rows: NightRow...) -> [HKObject] {
+        HealthExport.buildSamples(Summary(nights: rows), types: HealthExport.shareTypes)
     }
 
-    func testShortEstimatedPeriodExportsNothing() {
-        for kind in ["main", "nap", "other", "rest"] {
-            for hours in [38.0 / 60, 2.9] {
-                let summary = Summary(nights: [desk(kind, hours: hours)])
-                XCTAssertTrue(HealthExport.buildSamples(summary, types: HealthExport.shareTypes).isEmpty, kind)
-            }
+    private func stale(_ saved: [HKObject], _ rows: NightRow...) -> Set<UUID> {
+        let summary = Summary(nights: rows)
+        let wanted = Set(HealthExport.buildSamples(summary, types: HealthExport.shareTypes).map(id))
+        return Set(HealthExport.staleSamples(saved, wantedIDs: wanted, summary: summary).map(\.uuid))
+    }
+
+    func testOnlyAVerdictOfSleepWrites() {
+        XCTAssertFalse(samples(desk()).isEmpty)
+        // No verdict means an old core. It must not fall back to a guess.
+        for verdict in ["hold", "remove", "future", nil] {
+            XCTAssertTrue(samples(desk().judged(verdict, vitals: true)).isEmpty, verdict ?? "none")
+            XCTAssertTrue(HealthExport.recordedSleepPeriods([desk().judged(verdict)]).isEmpty)
         }
-        var unstaged = desk()
-        unstaged.stages_full = nil
-        unstaged.staging_source = nil
-        XCTAssertTrue(HealthExport.buildSamples(Summary(nights: [unstaged]), types: HealthExport.shareTypes).isEmpty)
-        XCTAssertTrue(HealthExport.recordedSleepPeriods([unstaged, desk()]).isEmpty)
     }
 
-    func testNightExportsWithRingEstimatedOrMissingStages() {
-        for source in ["ring", "xgb", "nssa", nil] {
-            var row = full(night(start: 1_800_000_000, hours: 7), hr: [900, 1200], rhr: 50, hrv: 70)
-            row.sleep_kind = "main"
-            row.staging_source = source
-            if source == nil { row.stages_full = nil }
-            let samples = HealthExport.buildSamples(Summary(nights: [row]), types: HealthExport.shareTypes)
-            var prefixes = ["sleep.inbed.", "rhr.", "hr.", "spo2."]
-            if source != nil { prefixes.append("sleep.100.") }
-            if HealthExport.ringHRVType != nil { prefixes.append("hrv.") }
-            for prefix in prefixes {
-                XCTAssertTrue(samples.contains { id($0).hasPrefix("openoura." + prefix) }, "\(source ?? "none") \(prefix)")
-            }
-        }
-        // A bad night with gaps still counts.
-        var poor = desk(hours: 7)
-        poor.stages_full = Array(repeating: 4, count: 440) + Array(repeating: 0, count: 200) + Array(repeating: 2, count: 200)
-        XCTAssertTrue(poor.hasCredibleVitals)
-    }
-
-    func testLongPeriodNeedsSleepAndTimeDeclaredByTheRing() {
-        var awake = desk(hours: 3.5)
-        XCTAssertTrue(awake.isCredibleSleep)
-        awake.stages_full = Array(repeating: 4, count: 300) + Array(repeating: 2, count: 120)
-        XCTAssertFalse(awake.isCredibleSleep)
-        XCTAssertTrue(awake.isRest)
-        // Later signals stretched a 20-minute declaration.
-        var stretched = desk(hours: 3.3)
-        stretched.declared_ds = 12_000
-        XCTAssertFalse(stretched.isCredibleSleep)
-        stretched.staging_source = "ring"
-        XCTAssertTrue(stretched.isCredibleSleep)
-    }
-
-    func testRingStagedNapExportsSleepTimesOnly() {
-        var nap = desk("nap", hours: 0.5)
-        nap.staging_source = "ring"
-        let ids = Set(HealthExport.buildSamples(Summary(nights: [nap]), types: HealthExport.shareTypes).map(id))
-        XCTAssertEqual(ids, ["openoura.sleep.inbed.100", "openoura.sleep.100.0.60"])
-        // Heart samples that an older version saved for the nap go. The sleep stays.
-        let result = reconcile(previouslyExported(nap), nap)
-        XCTAssertEqual(Set(result.stored.map(id)), ids)
-        nap.stages_full = Array(repeating: 4, count: 40) + Array(repeating: 2, count: 20)
-        XCTAssertFalse(nap.isCredibleSleep)
-        // An older summary can call it main. It is never the day's main sleep.
-        nap.stages_full = Array(repeating: 2, count: 60)
-        nap.sleep_kind = "main"
-        XCTAssertTrue(nap.isOtherSleep)
-    }
-
-    func testPreviouslyExportedShortPeriodIsRemoved() throws {
-        let saved = previouslyExported(desk())
+    func testOnlyARemoveVerdictDeletesAndOnlyOurSamples() throws {
+        let saved = samples(desk())
         XCTAssertEqual(Set(saved.compactMap { ($0 as? HKSample)?.sampleType }), HealthExport.shareTypes)
-        var real = full(night(start: 1_800_030_000, hours: 7, rawStart: 300_100), hr: [900], rhr: 50, hrv: 70)
-        real.spo2_packets = [OxygenPacket(ring_ds: 301_000, captured_unix: 1_800_060_000, unix: 1_800_030_600, percent: 97)]
         let rhr = try XCTUnwrap(HKObjectType.quantityType(forIdentifier: .restingHeartRate))
         let at = Date(timeIntervalSince1970: 1_800_001_000)
-        func foreign(_ metadata: [String: Any]?) -> HKObject {
+        let others = [nil, [HKMetadataKeySyncIdentifier: "watch.rhr.100", HKMetadataKeySyncVersion: 1,
+                            "OpenOuraSleepCapture": "100.22900.1800100000"]].map { (metadata: [String: Any]?) in
             HKQuantitySample(type: rhr, quantity: HKQuantity(unit: .count().unitDivided(by: .minute()), doubleValue: 60),
                              start: at, end: at, metadata: metadata)
         }
-        let others = [foreign(nil), foreign([HKMetadataKeySyncIdentifier: "watch.rhr.100", HKMetadataKeySyncVersion: 1,
-                                             "OpenOuraSleepCapture": "100.22900.1800100000"])]
-        for kind in ["rest", "main", "nap"] {
-            let summary = Summary(nights: [real, desk(kind)])
-            let wanted = HealthExport.buildSamples(summary, types: HealthExport.shareTypes)
-            let night = HealthExport.buildSamples(Summary(nights: [real]), types: HealthExport.shareTypes)
-            XCTAssertEqual(Set(wanted.map(id)), Set(night.map(id)))
-            let stale = HealthExport.staleSamples(saved + night + others, wantedIDs: Set(wanted.map(id)), summary: summary)
-            XCTAssertEqual(Set(stale.map(\.uuid)), Set(saved.map(\.uuid)), kind)
+        XCTAssertEqual(stale(saved + others, desk().judged("remove")), Set(saved.map(\.uuid)))
+        for verdict in ["hold", nil] {
+            XCTAssertTrue(stale(saved, desk().judged(verdict)).isEmpty, verdict ?? "none")
         }
     }
 
-    func testUpgradeRunsOneCleanupEvenIfTheDataIsUnchanged() {
-        XCTAssertTrue(HealthExport.fingerprint(Summary()).contains("|credible-sleep-v1"))
+    func testARemovedPeriodCannotDeleteAnotherNightAfterTheRingClockRestarts() {
+        // Seven hours of real sleep, then a restart. The desk period reuses its counters
+        // 13 hours later. The night is no longer in the summary.
+        let night = full(self.night(start: 1_799_950_000, hours: 7), hr: [900, 1200], rhr: 50, hrv: 70)
+        let saved = samples(night)
+        XCTAssertTrue(stale(saved, desk().judged("remove")).isEmpty)
+        // A real nap there cannot delete it either.
+        XCTAssertTrue(stale(saved, desk().judged("sleep")).isEmpty)
+        // And a period inside a longer saved night cannot take the whole night with it.
+        let inside = full(self.night(start: 1_800_000_000, hours: 7), hr: [], rhr: 50, hrv: 70)
+        let whole = samples(inside).filter { ($0 as? HKCategorySample) != nil }
+        XCTAssertTrue(stale(whole, desk().judged("remove")).isEmpty)
     }
 
-    func testProtectedPartialStagesKeepTheRestOfTheNight() {
-        // Only the ring's stages make this night credible. Withholding them must not undo that.
-        var row = full(night(start: 1_800_000_000, hours: 8), hr: [900, 1200], rhr: 50, hrv: 70)
-        row.declared_ds = 9_000
-        let saved = reconcile([], row).stored
-        row.stages_full = Array(repeating: 2, count: 600) + Array(repeating: 0, count: 360)
-        XCTAssertTrue(reconcile(saved, row).stale.isEmpty)
-        let protected = HealthExport.protectExistingStages(Summary(nights: [row]), existing: saved)
-        XCTAssertFalse(HealthExport.buildSamples(protected, types: HealthExport.shareTypes).map(id)
-            .contains { $0.hasPrefix("openoura.sleep.100.") })
+    func testRingStagedNapKeepsItsSleepWhateverModelStagesIt() {
+        for source in ["ring", "xgb", "nssa"] {
+            var nap = desk().judged("sleep")
+            nap.sleep_kind = "nap"
+            nap.staging_source = source
+            let ids = Set(samples(nap).map(id))
+            XCTAssertEqual(ids, ["openoura.sleep.inbed.100", "openoura.sleep.100.0.76"])
+            // Heart samples from an older version go. The sleep stays.
+            XCTAssertEqual(Set(reconcile(samples(desk()), nap).stored.map(id)), ids)
+        }
+    }
+
+    func testAManualBedtimeKeepsItsEarlierSamples() {
+        let earlier = full(night(start: 1_800_000_000, hours: 2.5), hr: [300, 900], rhr: 60, hrv: 50)
+        var manual = earlier.judged("sleep")
+        manual.sleep_kind = "other"
+        manual.bedtime_manual = true
+        XCTAssertEqual(Set(samples(manual).map(id)), ["openoura.sleep.inbed.100", "openoura.sleep.100.0.300"])
+        // Only the resting heart rate goes, because this is not the main sleep.
+        XCTAssertEqual(reconcile(samples(earlier), manual).stale.map(id), ["openoura.rhr.100"])
+    }
+
+    func testAMainSleepWithoutRingEvidenceByDayWritesNoRecoveryValues() {
+        let day = full(night(start: 1_800_000_000, hours: 4), hr: [300], rhr: 60, hrv: 50)
+            .judged("sleep", vitals: true, recovery: false)
+        let ids = samples(day).map(id)
+        XCTAssertTrue(ids.contains { $0.hasPrefix("openoura.hr.") })
+        XCTAssertFalse(ids.contains { $0.hasPrefix("openoura.rhr.") || $0.hasPrefix("openoura.hrv.") })
+    }
+
+    func testAChangedVerdictExportsAgain() throws {
+        let types = HealthExport.shareTypes
+        let held = Summary(nights: [desk().judged("hold")])
+        let previous = HealthExport.exportFingerprint(held, types: types)
+        var changes = [desk(), desk().judged("sleep"), desk().judged("remove"), desk().judged("sleep", vitals: true, recovery: false)]
+        var evidence = desk().judged("hold")
+        evidence.sleep_evidence = SleepEvidence(ring_asleep_ds: 9_000)
+        changes.append(evidence)
+        let prints = changes.map { HealthExport.exportFingerprint(Summary(nights: [$0]), types: types) }
+        XCTAssertEqual(Set(prints + [previous]).count, 6)
+        // The background export sees the change too, and writes the same samples.
+        let now = Summary(nights: [desk()])
+        let delta = HealthExport.backgroundChanges(now, previous: previous, types: types)
+        XCTAssertEqual(delta.nights.count, 1)
+        XCTAssertTrue(HealthExport.buildSamples(delta, types: types).contains { id($0) == "openoura.sleep.inbed.100" })
+    }
+
+    func testUpgradeCleansUpWithoutNewData() {
+        // The old version recorded a fingerprint and wrote these samples. The night itself
+        // is unchanged, so only the new rule can start the export that removes them.
+        let types = HealthExport.shareTypes
+        let current = Summary(nights: [desk().judged("remove")])
+        let fingerprint = HealthExport.exportFingerprint(current, types: types)
+        let old = fingerprint.replacingOccurrences(of: "|credible-sleep-v2", with: "")
+        XCTAssertNotEqual(fingerprint, old)
+        // A locked phone writes nothing. The next export with the app open cleans up.
+        XCTAssertTrue(HealthExport.buildSamples(HealthExport.backgroundChanges(current, previous: old, types: types),
+                                                types: types).isEmpty)
+        let saved = samples(desk())
+        XCTAssertEqual(Set(reconcile(saved, desk().judged("remove")).stale.map(\.uuid)), Set(saved.map(\.uuid)))
+        XCTAssertTrue(reconcile([], desk().judged("remove")).stored.isEmpty)
     }
 }

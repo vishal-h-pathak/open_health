@@ -53,6 +53,15 @@ struct SleepSignalGaps: Codable {
     var hasGaps: Bool { beats > 0 || motion > 0 || temperature > 0 }
 }
 
+/// Why the core reached its verdict. See `sleep_evidence.rs`.
+struct SleepEvidence: Codable, Equatable {
+    var reason: String?
+    var declared_ds: Int64?
+    var ring_asleep_ds: Int64?
+    var worn_pct: Double?
+    var off_finger_s: Double?
+}
+
 struct NightRow: Codable, Identifiable {
     var date: String?; var ymd: String?; var start_ds: Int64?; var end_ds: Int64?
     var raw_start_ds: Int64?; var raw_end_ds: Int64?; var bedtime_adjusted: Bool?
@@ -84,51 +93,28 @@ struct NightRow: Codable, Identifiable {
     var sleep_kind: String?
     var is_nap: Bool?
     var isNap: Bool { sleep_kind.map { $0 == "nap" } ?? (is_nap == true) }
-    // A saved summary or new stages can still call a period main that no longer qualifies.
-    var isOtherSleep: Bool { sleep_kind == "other" || (sleep_kind == "main" && isCredibleSleep && !isLong) }
-    var isRest: Bool { sleep_kind == "rest" || (sleep_kind == "main" && !isCredibleSleep) }
+    var isOtherSleep: Bool { sleep_kind == "other" }
+    // Versions before the verdict saved short still periods as main sleep.
+    var isRest: Bool {
+        sleep_kind == "rest" || (sleep_kind == "main" && sleep_export == nil && durationS < 3 * 3600)
+    }
     var isSideSleep: Bool { isNap || isOtherSleep || isRest }
 
-    /// Bedtime that the ring declared or the user set, in ring time. Absent in older summaries.
-    var declared_ds: Int64? = nil
+    /// The core's verdict for Apple Health: "sleep", "hold" or "remove". It is fixed
+    /// before any model here restages the night, so every export path agrees. Without
+    /// one (an old summary or an old core) nothing is written and nothing is removed.
+    var sleep_export: String? = nil
+    var export_vitals: Bool? = nil
+    var export_recovery: Bool? = nil
+    var sleep_evidence: SleepEvidence? = nil
     /// Set when saved stages in Apple Health must not be replaced by this partial record.
     var stages_withheld: Bool? = nil
-    static let mainSleepS: Double = 3 * 3600
-    private static let mainAsleepS: Double = 90 * 60
-    private static let ringNapAsleepS: Double = 15 * 60
-    /// The length of the period, also for older rows that only have clock times.
-    private var periodS: Double {
-        if durationS > 0 { return durationS }
-        func minutes(_ text: String?) -> Int? {
-            let parts = (text ?? "").split(separator: ":").compactMap { Int($0) }
-            return parts.count == 2 ? parts[0] * 60 + parts[1] : nil
-        }
-        guard let from = minutes(start), let to = minutes(end) else { return 0 }
-        return Double((to - from + 1440) % 1440) * 60
-    }
-    private var isLong: Bool { periodS >= Self.mainSleepS }
-    private var declaredS: Double {
-        if let declared_ds { return Double(declared_ds) / 10 }
-        if bedtime_manual != true, let raw_start_ds, let raw_end_ds { return Double(raw_end_ds - raw_start_ds) / 10 }
-        return periodS
-    }
-    /// Whether this counts as sleep outside the ring's own log. The ring declares a
-    /// bedtime after any still spell, and the phone's model can read a quiet desk as
-    /// light sleep, so a short period needs stages that the ring itself recorded.
-    /// The rule for long periods matches `sleep_kinds` in oura-summary.
-    var isCredibleSleep: Bool {
-        guard sleep_kind != "rest", periodS > 0 else { return false }
-        let codes = hypnogram ?? []
-        let step = stageGrid(duration: periodS).step
-        let asleep = Double(codes.reduce(0) { $0 + ((1...3).contains($1) ? 1 : 0) }) * step
-        let scored = Double(codes.reduce(0) { $0 + ((1...4).contains($1) ? 1 : 0) }) * step
-        let ringStaged = staging_source == "ring"
-        guard isLong else { return ringStaged && asleep >= Self.ringNapAsleepS }
-        if scored * 2 > periodS, asleep < Self.mainAsleepS { return false }
-        return declaredS >= Self.mainSleepS || (ringStaged && asleep >= Self.mainAsleepS)
-    }
-    /// Heart rate, HRV and blood oxygen need a long sleep. A nap has sleep times only.
-    var hasCredibleVitals: Bool { isLong && isCredibleSleep }
+    var isCredibleSleep: Bool { sleep_export == "sleep" && sleep_kind != "rest" }
+    /// Heart rate and blood oxygen may be written.
+    var hasCredibleVitals: Bool { isCredibleSleep && export_vitals == true }
+    /// HRV may be written, and resting heart rate for the main sleep.
+    var hasCredibleRecovery: Bool { hasCredibleVitals && export_recovery == true }
+    var isRuledOutAsSleep: Bool { sleep_export == "remove" }
     var stagingKey: String { "\(start_ds ?? 0):\(start_unix ?? captured_unix ?? 0)" }
     var hypnogram: [Int]? { stages_full ?? stages }
     var analysisStages: [Int] {
@@ -535,7 +521,7 @@ extension Summary {
     // Older summaries have no sleep kind and sometimes no wake date.
     func night(forDay day: String) -> NightRow? {
         let periods = nights.filter { wakeYmd($0) == day }
-        if let main = periods.first(where: { $0.sleep_kind == "main" && !$0.isSideSleep }) { return main }
+        if let main = periods.first(where: { $0.sleep_kind == "main" && !$0.isRest }) { return main }
         if !periods.isEmpty {
             return periods.filter { !$0.isSideSleep }.max { $0.durationS < $1.durationS }
         }

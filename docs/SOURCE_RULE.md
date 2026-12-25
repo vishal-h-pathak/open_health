@@ -14,20 +14,27 @@ All windows are half-open: the start is inside and the end is not. One exception
 
 | Type | Samples |
 | --- | --- |
-| Sleep analysis | In bed, Core, Deep, REM, Awake. A period under 3 hours only if the ring recorded its stages. |
-| Heart rate | Sleep periods of 3 hours or more only, at the ring's recorded times, about one per 5 minutes. A night without timed readings has none. |
-| HRV (RMSSD, iOS 27 or later) | One per sleep period of 3 hours or more, at its end. |
+| Sleep analysis | In bed, Core, Deep, REM, Awake. Only periods that meet the rule below. |
+| Heart rate | Sleep of 3 hours or more only, at the ring's recorded times, about one per 5 minutes. A night without timed readings has none. |
+| HRV (RMSSD, iOS 27 or later) | The main sleep, and any sleep of 3 hours or more that the ring itself recorded, at its end. |
 | Resting heart rate | Main sleep only, at its end. |
-| Oxygen saturation | Direct ring readings, in sleep periods of 3 hours or more. |
+| Oxygen saturation | Direct ring readings, in sleep of 3 hours or more. |
 
 A ring sleep period is one Oura Seam `inBed` sample. Rest periods produce nothing.
 
-The ring reports a bedtime after any still spell, and stages estimated on the iPhone can read a quiet desk as light sleep. So a period counts as sleep only in these cases:
+The ring reports a bedtime after any still spell, and stages estimated on the iPhone can read a quiet desk as light sleep. So the core gives each period one verdict (`crates/oura-summary/src/sleep_evidence.rs`). Every period needs a pulse in at least half of its 5-minute blocks, and skin temperature if that was recorded.
 
-- **3 hours or more:** the ring declared at least 3 hours of bedtime, or recorded at least 90 minutes of sleep stages itself. If most of the period has stages, they must also show at least 90 minutes of sleep.
-- **Under 3 hours:** the ring itself recorded at least 15 minutes of sleep stages.
+| Situation | Written |
+| --- | --- |
+| Night of 3 hours or more, with 3 hours of bedtime from the ring | Everything |
+| The same, but the ring closed the bedtime early: needs a pulse in 80% of the time, and sleep in half of it | Everything |
+| Night in parts, up to 2 hours apart, 3 hours or more in total | Each part. Resting heart rate and HRV once, for the main part. |
+| Any period with 15 minutes or more of sleep recorded by the ring | Sleep. Heart rate and oxygen from 3 hours. Resting heart rate and HRV need 90 minutes of that sleep. |
+| Bedtime set by the user | Sleep. Heart rate and oxygen from 3 hours. |
+| Long daytime period with only estimated sleep, an evening that ends before midnight, or no pulse data | Nothing new. Earlier samples stay. |
+| Mostly awake, ring off the finger, or a short daytime estimate | Nothing. Earlier samples from that time are removed when the app is open. |
 
-If a saved period stops meeting the rule, the next export with the app open removes its samples.
+A night lies at least one hour between midnight and 07:00 and not mostly between 09:00 and 20:00. These hours move with the daytime hours in the profile. If most of a night has stages, they must show at least 90 minutes of sleep.
 The ring writes no temperature, because HealthKit does not let apps write `appleSleepingWristTemperature`.
 
 ## How to detect a ring sample
