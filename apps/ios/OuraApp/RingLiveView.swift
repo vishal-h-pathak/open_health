@@ -24,8 +24,14 @@ enum LiveText {
         return "\(dBm) dBm · \(word)"
     }
 
-    static func missingBeat(reason: String?, rejectedAt: Date?, now: Date) -> String {
+    /// The ring gets this long to send a first beat.
+    static let beatPatience: TimeInterval = 30
+
+    static func missingBeat(reason: String?, rejectedAt: Date?, acceptedAt: Date?, frameAt: Date?, now: Date) -> String {
         if let reason { return reason }
+        if frameAt == nil, let acceptedAt, now.timeIntervalSince(acceptedAt) >= beatPatience {
+            return "the ring accepted live mode but sent no beats"
+        }
         if let rejectedAt, now.timeIntervalSince(rejectedAt) < fresh {
             return "the ring sees a pulse but marks it unreliable; keep your hand still"
         }
@@ -100,18 +106,21 @@ struct RingLiveView: View {
         .background(Obs.paper)
         .navigationTitle("Live")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await live.refresh() }
+        .task {
+            live.opened()
+            await live.refresh()
+        }
         .onChange(of: ring.busy) { _, busy in
             // The sync at launch may have held the ring when this screen opened.
             if !busy, live.info == nil { Task { await live.refresh() } }
         }
-        .onDisappear { live.stop() }
+        .onDisappear { live.closed() }
     }
 
     // ── controls ──
 
     private var statusText: String {
-        if live.restoring { return "Putting the ring’s normal setting back…" }
+        if live.restoring { return "Putting your ring back to normal…" }
         switch live.phase {
         case .idle: return "Not connected"
         case .connecting: return "Looking for your ring…"
@@ -195,7 +204,8 @@ struct RingLiveView: View {
             LiveRow("beat interval", beat.map { "\($0.ibi) ms" },
                     note: beat != nil ? "one beat, marked valid by the ring"
                         : streaming ? LiveText.missingBeat(reason: live.unavailable[.heartRate],
-                                                           rejectedAt: live.rejectedBeatAt, now: now)
+                                                           rejectedAt: live.rejectedBeatAt, acceptedAt: live.acceptedAt,
+                                                           frameAt: live.beatFrameAt, now: now)
                         : "start live to stream")
             LiveRow("motion", motion.map { LiveText.movement($0.spread) },
                     note: motion != nil ? nil

@@ -501,8 +501,14 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
             historyFrames = 0
             historyBytes = 0
         }
-        dlog("recv", "\(v.count)B [\(characteristic.uuid.uuidString.prefix(8).lowercased())] \(v.hexString)")
+        if !Self.isLiveFrame(v) { dlog("recv", "\(v.count)B [\(characteristic.uuid.uuidString.prefix(8).lowercased())] \(v.hexString)") }
         deliver(v)
+    }
+
+    /// Live accelerometer samples (`0x33`) and heart beats (`0x2f … 0x28`), dozens a second.
+    static func isLiveFrame(_ data: Data) -> Bool {
+        let bytes = data.prefix(3).map { $0 }
+        return bytes.first == 0x33 || (bytes.count == 3 && bytes[0] == 0x2f && bytes[2] == 0x28)
     }
 
     /// Extended history data is `0x2f … 0x43`; legacy history packets use event

@@ -7,6 +7,8 @@ enum SyncTrigger: String {
     // Live mode drains the ring faster. Leave the time between these two rows out of
     // discharge analysis; a start without a stop means the app was killed.
     case liveStart = "live_start", liveStop = "live_stop"
+    /// The ring was put back to normal by a second connection, after a stop it had not confirmed.
+    case liveRestore = "live_restore"
 }
 
 enum ChargingState: String {

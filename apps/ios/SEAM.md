@@ -18,13 +18,16 @@ active energy, distance, workouts or temperature. See `docs/SOURCE_RULE.md`.
 **Live** (home screen, Device section, or the ring sheet) reads the ring's state when it opens.
 **Start live** streams heart rate and motion for 5 minutes. It writes nothing to Apple Health.
 
-Before it changes the ring's heart-rate setting, the app saves the old one. Stopping puts it back
-and reads it from the ring to confirm. If the link is lost first, the app reconnects once, and
-otherwise the next sync restores it. `crates/oura-core/src/live.rs` lists every command sent.
+Before it changes the ring, the app saves the old heart-rate setting and that the motion stream is
+on. Stopping puts both back and checks with the ring. If the link is lost first, the app reconnects
+once while the screen is open, and otherwise the next sync does it. A saved setting older than
+24 hours is discarded. The commands live mode sends are listed at the top of
+`crates/oura-core/src/live.rs`.
 
 `battery_log.csv` gets a `live_start` and a `live_stop` row. Leave the time between them out of
-discharge analysis. On `live_stop`, `sync_ok` means the ring confirmed its old setting. A
-`live_start` without a `live_stop` means the app was killed.
+discharge analysis. On `live_stop`, `sync_ok` means the ring confirmed that it is back to normal. If
+it did not, a `live_restore` row follows when the reconnect managed it. A `live_start` without a
+`live_stop` means the app was killed.
 
 ## One-time setup on the Mac
 

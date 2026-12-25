@@ -457,9 +457,13 @@ final class RingSync: ObservableObject {
         guard !busy, RingLink.shared.user == nil, let key = Keychain.loadKey() else { return nil }
         let now = Date()
         let resuming = hasIncompleteSync
-        guard Self.shouldSync(now: now, lastSuccess: lastSuccessfulSyncAt, lastAttempt: lastAutomaticAttemptAt,
-                              paused: paused, incomplete: resuming || PendingRestore().load() != nil,
-                              scheduled: scheduled) else { return nil }
+        func allowed(incomplete: Bool) -> Bool {
+            Self.shouldSync(now: now, lastSuccess: lastSuccessfulSyncAt, lastAttempt: lastAutomaticAttemptAt,
+                            paused: paused, incomplete: incomplete, scheduled: scheduled)
+        }
+        // A ring that live mode could not put back skips the cooldown a few times.
+        guard allowed(incomplete: resuming)
+            || (allowed(incomplete: true) && PendingRestores().takeRetry(knownSerial)) else { return nil }
         lastAutomaticAttemptAt = now
         if resuming { status = "Resuming sync…" }
         return await run(keyHex: key, source: resuming ? .resume : .automatic)
@@ -660,7 +664,7 @@ final class RingSync: ObservableObject {
             // will not hand it back.
             let adoption = adopt(report.keyHex)
             BatteryMonitor.shared.reset()
-            PendingRestore().clear() // a factory reset cleared the ring's settings
+            PendingRestores().clear(report.serial) // a factory reset cleared this ring's settings
             rememberSerial(report.serial)
             rememberPeripheral(t.connectedPeripheralID)
             switch adoption {
@@ -891,7 +895,7 @@ final class RingSync: ObservableObject {
 
             let s = RingSession(writer: RingWriter(t))
             session = s
-            if let baseline = PendingRestore().load() { s.setPendingRestore(baseline: baseline) }
+            s.setPendingRestore(pending: PendingRestores().all())
             runEvents += attemptEvents
             attemptEvents = 0
             liveBatteryAt = Date()
@@ -902,7 +906,7 @@ final class RingSync: ObservableObject {
                 }
                 if let serial = s.ringSerial(), serial != "unknown" { sessionSerial = serial }
                 if let reading = s.liveBattery() { liveBattery = reading }
-                if s.pendingRestored() { PendingRestore().clear() }
+                if let remaining = s.restoreOutcome() { PendingRestores().update(remaining) }
             }
             UserDefaults.standard.set(true, forKey: Self.syncIncompleteKey)
             pump?.cancel()
