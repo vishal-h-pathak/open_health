@@ -357,6 +357,11 @@ uint64_t uniffi_oura_core_fn_method_ringsession_live(void*_Nonnull ptr, RustBuff
 RustBuffer uniffi_oura_core_fn_method_ringsession_live_battery(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_OXYGEN_MODE
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_OXYGEN_MODE
+RustBuffer uniffi_oura_core_fn_method_ringsession_oxygen_mode(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PAIR
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_PAIR
 uint64_t uniffi_oura_core_fn_method_ringsession_pair(void*_Nonnull ptr, RustBuffer existing_key_hex
@@ -375,6 +380,11 @@ RustBuffer uniffi_oura_core_fn_method_ringsession_restore_outcome(void*_Nonnull 
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_RING_SERIAL
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_RING_SERIAL
 RustBuffer uniffi_oura_core_fn_method_ringsession_ring_serial(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_SET_OVERNIGHT_OXYGEN
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_SET_OVERNIGHT_OXYGEN
+uint64_t uniffi_oura_core_fn_method_ringsession_set_overnight_oxygen(void*_Nonnull ptr, RustBuffer key_hex, int8_t on, RustBuffer expected_serial
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_FN_METHOD_RINGSESSION_SET_PENDING_RESTORE
@@ -878,6 +888,12 @@ uint16_t uniffi_oura_core_checksum_method_ringsession_live_battery(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_OXYGEN_MODE
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_OXYGEN_MODE
+uint16_t uniffi_oura_core_checksum_method_ringsession_oxygen_mode(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_PAIR
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_PAIR
 uint16_t uniffi_oura_core_checksum_method_ringsession_pair(void
@@ -899,6 +915,12 @@ uint16_t uniffi_oura_core_checksum_method_ringsession_restore_outcome(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_RING_SERIAL
 #define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_RING_SERIAL
 uint16_t uniffi_oura_core_checksum_method_ringsession_ring_serial(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_SET_OVERNIGHT_OXYGEN
+#define UNIFFI_FFIDEF_UNIFFI_OURA_CORE_CHECKSUM_METHOD_RINGSESSION_SET_OVERNIGHT_OXYGEN
+uint16_t uniffi_oura_core_checksum_method_ringsession_set_overnight_oxygen(void
     
 );
 #endif

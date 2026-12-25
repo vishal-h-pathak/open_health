@@ -9,6 +9,9 @@ enum SyncTrigger: String {
     case liveStart = "live_start", liveStop = "live_stop"
     /// The ring was put back to normal by a second connection, after a stop it had not confirmed.
     case liveRestore = "live_restore"
+    /// Overnight blood oxygen was switched on the ring, which changes its drain from then on.
+    /// `sync_ok` means the ring confirmed it.
+    case spo2On = "spo2_on", spo2Off = "spo2_off"
 }
 
 enum ChargingState: String {

@@ -4,12 +4,12 @@ import UIKit
 // Live mode: an opt-in stream of heart rate and motion, plus the ring's own state and the
 // newest recorded values. The commands and the restore logic are in crates/oura-core/src/live.rs.
 
-/// The ring takes one connection. Whoever cannot claim it gives up, so a sync and live
-/// mode never wait for each other.
+/// The ring takes one connection. Whoever cannot claim it gives up, so a sync, live mode
+/// and a change of ring settings never wait for each other.
 @MainActor
 final class RingLink {
     static let shared = RingLink()
-    enum User { case sync, live }
+    enum User { case sync, live, settings }
     private(set) var user: User?
 
     func claim(_ new: User) -> Bool {
@@ -19,6 +19,14 @@ final class RingLink {
     }
     func release(_ old: User) {
         if user == old { user = nil }
+    }
+    /// Why a claim was refused.
+    var busyText: String {
+        switch user {
+        case .live: return "Live mode is using your ring. Stop it, then try again."
+        case .settings: return "A ring setting is being changed. Try again in a moment."
+        case .sync, nil: return "A sync is using the ring. Try again when it finishes."
+        }
     }
 }
 
@@ -211,6 +219,8 @@ final class RingLive: ObservableObject {
         var record: @MainActor (_ trigger: SyncTrigger, _ battery: LiveBattery?, _ readAt: Date, _ serial: String?,
                                 _ ok: Bool, _ events: Int) async -> Void
         var latest: @MainActor (_ serial: String) async -> LatestRecorded
+        /// The ring's blood oxygen mode, when the ring's state was read.
+        var oxygen: @MainActor (OxygenMode) -> Void = { _ in }
         /// How often the ring's new history is saved while streaming.
         var drainEvery: Duration = .seconds(60)
         /// How long the ring gets to confirm its old setting before the link is dropped.
@@ -233,7 +243,8 @@ final class RingLive: ObservableObject {
                     await Task.detached(priority: .utility) {
                         latestRecorded(dbPath: DB.readPath(), serial: serial, nowUnix: Date().timeIntervalSince1970)
                     }.value
-                })
+                },
+                oxygen: { OvernightOxygen.shared.ringReported($0) })
         }
     }
 
@@ -356,7 +367,7 @@ final class RingLive: ObservableObject {
         guard let key = deps.key() else { message = "Pair your ring to use live mode."; return }
         guard deps.available() else { return }
         guard deps.link.claim(.live) else {
-            message = "A sync is using the ring. Try again when it finishes."
+            message = deps.link.busyText
             return
         }
         // Its own task: the screen's task is cancelled when it closes, and the ring must
@@ -468,6 +479,7 @@ final class RingLive: ObservableObject {
         case .info(let ring):
             info = ring
             infoAt = now
+            if let mode = ring.oxygenMode { deps.oxygen(mode) }
         case .streaming:
             if phase == .reading { streamingBegan(now) }
         case .stopping:

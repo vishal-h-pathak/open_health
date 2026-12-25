@@ -33,6 +33,16 @@ enum Ending {
     Ignores(u32),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum OxygenWrite {
+    Applied,
+    /// Applied, but the reply is lost.
+    NoReply,
+    /// Applied, and then the ring answers nothing about SpO2.
+    ThenSilent,
+    Refused(u8),
+}
+
 /// A ring that keeps the state live mode touches and answers like open_oura's captures.
 struct Ring {
     tx: broadcast::Sender<Vec<u8>>,
@@ -40,6 +50,9 @@ struct Ring {
     /// (mode, subscription) of daytime HR.
     hr: Mutex<(u8, u8)>,
     acm: AtomicBool,
+    /// SpO2 mode, and how the ring treats a write to it.
+    oxygen: Mutex<u8>,
+    oxygen_write: OxygenWrite,
     mode_result: u8,
     ending: Mutex<Ending>,
     answers_status: bool,
@@ -56,6 +69,8 @@ impl Ring {
             writes: Mutex::default(),
             hr: Mutex::new(hr),
             acm: AtomicBool::new(false),
+            oxygen: Mutex::new(1),
+            oxygen_write: OxygenWrite::Applied,
             mode_result: 0,
             ending: Mutex::new(Ending::Normal),
             answers_status: true,
@@ -120,7 +135,24 @@ impl BleWriter for Ring {
                     self.send(&format!("2f062102{:02x}0002{:02x}", hr.0, hr.1));
                 }
             }
-            [0x2f, 2, 0x20, id @ (3 | 4 | 8 | 0x0b | 0x0d)] => self.send(&format!("2f0621{id:02x}01000000")),
+            [0x2f, 2, 0x20, 4] => {
+                let mode = *self.oxygen.lock().unwrap();
+                let silent = self.oxygen_write == OxygenWrite::ThenSilent && self.wrote("2f032204") > 0;
+                if self.answers_status && !silent {
+                    self.send(&format!("2f062104{mode:02x}000000"));
+                }
+            }
+            [0x2f, 3, 0x22, 4, mode @ (0 | 1)] => {
+                if let OxygenWrite::Refused(code) = self.oxygen_write {
+                    self.send(&format!("2f032304{code:02x}"));
+                    return;
+                }
+                *self.oxygen.lock().unwrap() = *mode;
+                if self.oxygen_write == OxygenWrite::Applied {
+                    self.send("2f03230400");
+                }
+            }
+            [0x2f, 2, 0x20, id @ (3 | 8 | 0x0b | 0x0d)] => self.send(&format!("2f0621{id:02x}01000000")),
             [0x2f, 3, 0x22, 2, 3] => {
                 if self.mode_result == 0 {
                     self.hr.lock().unwrap().0 = 3;
@@ -529,6 +561,7 @@ async fn info_only_changes_nothing_and_reports_the_ring() {
     assert_eq!(info.features.len(), 6);
     assert!(info.features.iter().all(|f| f.mode.as_deref() == Some("automatic") && !f.subscribed));
     assert_eq!(info.cached_bpm, Some(63));
+    assert_eq!(info.oxygen_mode, Some(OxygenMode::Automatic));
 }
 
 #[tokio::test]
@@ -563,6 +596,9 @@ async fn stop_before_streaming_changes_nothing_and_cancel_interrupts() {
     let result = cancelled.live(KEY.into(), LiveMode::Stream, 300, vec![], listener()).await;
     assert!(matches!(result, Err(SyncError::Interrupted { reason }) if reason == "transport closed"));
 }
+
+#[path = "oxygen_tests.rs"]
+mod oxygen;
 
 // ── history while streaming ──
 

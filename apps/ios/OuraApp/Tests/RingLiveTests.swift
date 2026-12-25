@@ -28,7 +28,7 @@ private final class FakeSession: LiveSession {
                                capabilities: [RingCapability(name: "Daytime heart rate", version: 1)],
                                features: [RingFeature(name: "Daytime heart rate", mode: "automatic", state: "idle",
                                                       subscribed: false)],
-                               cachedBpm: 61, cachedSpo2: nil)
+                               cachedBpm: 61, cachedSpo2: nil, oxygenMode: .off)
 
     func connect() async throws {
         log.append("connect")
@@ -85,6 +85,7 @@ final class RingLiveTests: XCTestCase {
     private var made: [FakeSession] = []
     private var rows: [(trigger: SyncTrigger, percent: Int?, ok: Bool, events: Int)] = []
     private var available = true
+    private var oxygen: [OxygenMode] = []
     /// Ring and database steps, in order.
     private var order: [String] = []
     private var drainEvery = Duration.milliseconds(20)
@@ -116,6 +117,7 @@ final class RingLiveTests: XCTestCase {
                 return LatestRecorded(skinTempC: nil, beats: nil, wear: nil, state: nil, motionSeconds: nil,
                                spo2Percent: nil, spo2Estimated: false, lastHour: [])
             },
+            oxygen: { self.oxygen.append($0) },
             drainEvery: drainEvery, stopLimit: .milliseconds(100), leaveLimit: .milliseconds(100)))
     }
 
@@ -273,6 +275,7 @@ final class RingLiveTests: XCTestCase {
         let live = makeLive(FakeSession())
         await live.refresh()
         XCTAssertEqual(live.info?.firmware, "3.4.3")
+        XCTAssertEqual(oxygen, [.off])
         XCTAssertEqual(made.first?.log.prefix(3), ["connect", "info", "drain"])
         XCTAssertTrue(rows.isEmpty)
         XCTAssertFalse(pending.has("S1"))
@@ -453,7 +456,7 @@ final class RingLiveTests: XCTestCase {
         defer { RingLink.shared.release(.live) }
         let key = await RingSync.shared.pair(existingKeyHex: String(repeating: "a", count: 32))
         XCTAssertNil(key)
-        XCTAssertEqual(RingSync.shared.status, RingSync.liveModeActive)
+        XCTAssertEqual(RingSync.shared.status, "Live mode is using your ring. Stop it, then try again.")
         XCTAssertFalse(RingSync.shared.pairing)
         XCTAssertEqual(RingLink.shared.user, .live)
     }

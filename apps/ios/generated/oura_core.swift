@@ -656,6 +656,12 @@ public protocol RingSessionProtocol : AnyObject {
     func liveBattery()  -> LiveBattery?
     
     /**
+     * The SpO2 mode `sync` read, kept even when the sync later fails. `None` when the ring
+     * did not report it.
+     */
+    func oxygenMode()  -> OxygenMode?
+    
+    /**
      * Pair with a **factory-reset** ring: install a 16-byte app-auth key over the
      * already-connected link and verify it authenticates. This is the on-device
      * equivalent of the desktop `oura pair`, so a ring can be adopted from the phone
@@ -684,6 +690,14 @@ public protocol RingSessionProtocol : AnyObject {
      * The serial `sync` stores events under, once it has read it.
      */
     func ringSerial()  -> String?
+    
+    /**
+     * Set overnight blood oxygen on ring `expected_serial` and read it back.
+     *
+     * An error means that nothing was changed. Once the write is sent this always returns
+     * a report, also when the link is lost.
+     */
+    func setOvernightOxygen(keyHex: String, on: Bool, expectedSerial: String?) async throws  -> OxygenReport
     
     /**
      * Have the next `sync` undo the record that matches its ring, after it authenticates.
@@ -859,6 +873,17 @@ open func liveBattery() -> LiveBattery? {
 }
     
     /**
+     * The SpO2 mode `sync` read, kept even when the sync later fails. `None` when the ring
+     * did not report it.
+     */
+open func oxygenMode() -> OxygenMode? {
+    return try!  FfiConverterOptionTypeOxygenMode.lift(try! rustCall() {
+    uniffi_oura_core_fn_method_ringsession_oxygen_mode(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Pair with a **factory-reset** ring: install a 16-byte app-auth key over the
      * already-connected link and verify it authenticates. This is the on-device
      * equivalent of the desktop `oura pair`, so a ring can be adopted from the phone
@@ -916,6 +941,29 @@ open func ringSerial() -> String? {
     uniffi_oura_core_fn_method_ringsession_ring_serial(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Set overnight blood oxygen on ring `expected_serial` and read it back.
+     *
+     * An error means that nothing was changed. Once the write is sent this always returns
+     * a report, also when the link is lost.
+     */
+open func setOvernightOxygen(keyHex: String, on: Bool, expectedSerial: String?)async throws  -> OxygenReport {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_oura_core_fn_method_ringsession_set_overnight_oxygen(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(keyHex),FfiConverterBool.lower(on),FfiConverterOptionString.lower(expectedSerial)
+                )
+            },
+            pollFunc: ffi_oura_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_oura_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_oura_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOxygenReport.lift,
+            errorHandler: FfiConverterTypeSyncError.lift
+        )
 }
     
     /**
@@ -1368,6 +1416,111 @@ public func FfiConverterTypeLiveReport_lift(_ buf: RustBuffer) throws -> LiveRep
 #endif
 public func FfiConverterTypeLiveReport_lower(_ value: LiveReport) -> RustBuffer {
     return FfiConverterTypeLiveReport.lower(value)
+}
+
+
+/**
+ * What happened after the write was sent.
+ */
+public struct OxygenReport {
+    public var serial: String
+    public var before: OxygenMode
+    /**
+     * What the ring reported afterwards; `None` when it could not be read back.
+     */
+    public var after: OxygenMode?
+    /**
+     * Why the ring refused the write, when it said so.
+     */
+    public var refusal: String?
+    public var battery: LiveBattery?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(serial: String, before: OxygenMode, 
+        /**
+         * What the ring reported afterwards; `None` when it could not be read back.
+         */after: OxygenMode?, 
+        /**
+         * Why the ring refused the write, when it said so.
+         */refusal: String?, battery: LiveBattery?) {
+        self.serial = serial
+        self.before = before
+        self.after = after
+        self.refusal = refusal
+        self.battery = battery
+    }
+}
+
+
+
+extension OxygenReport: Equatable, Hashable {
+    public static func ==(lhs: OxygenReport, rhs: OxygenReport) -> Bool {
+        if lhs.serial != rhs.serial {
+            return false
+        }
+        if lhs.before != rhs.before {
+            return false
+        }
+        if lhs.after != rhs.after {
+            return false
+        }
+        if lhs.refusal != rhs.refusal {
+            return false
+        }
+        if lhs.battery != rhs.battery {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+        hasher.combine(before)
+        hasher.combine(after)
+        hasher.combine(refusal)
+        hasher.combine(battery)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOxygenReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OxygenReport {
+        return
+            try OxygenReport(
+                serial: FfiConverterString.read(from: &buf), 
+                before: FfiConverterTypeOxygenMode.read(from: &buf), 
+                after: FfiConverterOptionTypeOxygenMode.read(from: &buf), 
+                refusal: FfiConverterOptionString.read(from: &buf), 
+                battery: FfiConverterOptionTypeLiveBattery.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OxygenReport, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.serial, into: &buf)
+        FfiConverterTypeOxygenMode.write(value.before, into: &buf)
+        FfiConverterOptionTypeOxygenMode.write(value.after, into: &buf)
+        FfiConverterOptionString.write(value.refusal, into: &buf)
+        FfiConverterOptionTypeLiveBattery.write(value.battery, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOxygenReport_lift(_ buf: RustBuffer) throws -> OxygenReport {
+    return try FfiConverterTypeOxygenReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOxygenReport_lower(_ value: OxygenReport) -> RustBuffer {
+    return FfiConverterTypeOxygenReport.lower(value)
 }
 
 
@@ -2013,13 +2166,20 @@ public struct RingInfo {
      */
     public var cachedBpm: UInt16?
     public var cachedSpo2: UInt8?
+    /**
+     * Whether the ring measures blood oxygen by itself; `None` when it did not say.
+     */
+    public var oxygenMode: OxygenMode?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(serial: String, hardware: String?, firmware: String?, apiVersion: String?, bootloader: String?, capabilities: [RingCapability], features: [RingFeature], 
         /**
          * The ring's last automatic values. It does not say when it measured them.
-         */cachedBpm: UInt16?, cachedSpo2: UInt8?) {
+         */cachedBpm: UInt16?, cachedSpo2: UInt8?, 
+        /**
+         * Whether the ring measures blood oxygen by itself; `None` when it did not say.
+         */oxygenMode: OxygenMode?) {
         self.serial = serial
         self.hardware = hardware
         self.firmware = firmware
@@ -2029,6 +2189,7 @@ public struct RingInfo {
         self.features = features
         self.cachedBpm = cachedBpm
         self.cachedSpo2 = cachedSpo2
+        self.oxygenMode = oxygenMode
     }
 }
 
@@ -2063,6 +2224,9 @@ extension RingInfo: Equatable, Hashable {
         if lhs.cachedSpo2 != rhs.cachedSpo2 {
             return false
         }
+        if lhs.oxygenMode != rhs.oxygenMode {
+            return false
+        }
         return true
     }
 
@@ -2076,6 +2240,7 @@ extension RingInfo: Equatable, Hashable {
         hasher.combine(features)
         hasher.combine(cachedBpm)
         hasher.combine(cachedSpo2)
+        hasher.combine(oxygenMode)
     }
 }
 
@@ -2095,7 +2260,8 @@ public struct FfiConverterTypeRingInfo: FfiConverterRustBuffer {
                 capabilities: FfiConverterSequenceTypeRingCapability.read(from: &buf), 
                 features: FfiConverterSequenceTypeRingFeature.read(from: &buf), 
                 cachedBpm: FfiConverterOptionUInt16.read(from: &buf), 
-                cachedSpo2: FfiConverterOptionUInt8.read(from: &buf)
+                cachedSpo2: FfiConverterOptionUInt8.read(from: &buf), 
+                oxygenMode: FfiConverterOptionTypeOxygenMode.read(from: &buf)
         )
     }
 
@@ -2109,6 +2275,7 @@ public struct FfiConverterTypeRingInfo: FfiConverterRustBuffer {
         FfiConverterSequenceTypeRingFeature.write(value.features, into: &buf)
         FfiConverterOptionUInt16.write(value.cachedBpm, into: &buf)
         FfiConverterOptionUInt8.write(value.cachedSpo2, into: &buf)
+        FfiConverterOptionTypeOxygenMode.write(value.oxygenMode, into: &buf)
     }
 }
 
@@ -2666,6 +2833,80 @@ public func FfiConverterTypeLiveStream_lower(_ value: LiveStream) -> RustBuffer 
 
 
 extension LiveStream: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The ring's SpO2 mode. `Other` is one this app never sets.
+ */
+
+public enum OxygenMode {
+    
+    case off
+    case automatic
+    case other
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOxygenMode: FfiConverterRustBuffer {
+    typealias SwiftType = OxygenMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OxygenMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .off
+        
+        case 2: return .automatic
+        
+        case 3: return .other
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OxygenMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .off:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .automatic:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .other:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOxygenMode_lift(_ buf: RustBuffer) throws -> OxygenMode {
+    return try FfiConverterTypeOxygenMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOxygenMode_lower(_ value: OxygenMode) -> RustBuffer {
+    return FfiConverterTypeOxygenMode.lower(value)
+}
+
+
+
+extension OxygenMode: Equatable, Hashable {}
 
 
 
@@ -3376,6 +3617,30 @@ fileprivate struct FfiConverterOptionTypeRingRestore: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeOxygenMode: FfiConverterRustBuffer {
+    typealias SwiftType = OxygenMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOxygenMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOxygenMode.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceUInt16: FfiConverterRustBuffer {
     typealias SwiftType = [UInt16]
 
@@ -3861,6 +4126,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_oura_core_checksum_method_ringsession_live_battery() != 16029) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_oura_core_checksum_method_ringsession_oxygen_mode() != 34546) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_oura_core_checksum_method_ringsession_pair() != 40653) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3871,6 +4139,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_ring_serial() != 50902) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_oura_core_checksum_method_ringsession_set_overnight_oxygen() != 33014) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_oura_core_checksum_method_ringsession_set_pending_restore() != 48280) {

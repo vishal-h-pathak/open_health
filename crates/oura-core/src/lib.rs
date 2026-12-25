@@ -8,6 +8,7 @@
 use serde_json::json;
 
 mod live;
+mod oxygen;
 
 uniffi::setup_scaffolding!();
 
@@ -495,6 +496,7 @@ pub struct RingSession {
     live_control: live::LiveControl,
     pending_restore: Mutex<Vec<live::RingRestore>>,
     restore_outcome: Mutex<Option<live::RingRestore>>,
+    oxygen_mode: Mutex<Option<oxygen::OxygenMode>>,
 }
 
 /// Bridges oura-link's `Transport` onto the Swift writer + the inbound frame channel.
@@ -611,6 +613,7 @@ impl RingSession {
             live_control: live::LiveControl::new(),
             pending_restore: Mutex::new(Vec::new()),
             restore_outcome: Mutex::new(None),
+            oxygen_mode: Mutex::new(None),
         })
     }
 
@@ -781,6 +784,8 @@ impl RingSession {
         let timing = self.live_control.timing;
         *self.restore_outcome.lock().unwrap() =
             live::restore_pending(client.transport(), &serial, &pending, timing).await;
+        // Only read: the app says so when it differs from what the user chose.
+        *self.oxygen_mode.lock().unwrap() = oxygen::read_mode(client.transport(), LIVE_BATTERY_TIMEOUT).await;
 
         // Mutex<Store> keeps the future Send across the drain's awaits (rusqlite's
         // Connection is !Sync), while still writing incrementally (no buffering).
