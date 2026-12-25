@@ -361,12 +361,14 @@ final class HealthExport: ObservableObject {
             }
             let touched = matches.filter { sample.startDate <= $0.end && sample.endDate >= $0.start }
             // The ring clock can restart, so another period may only look like the same
-            // recording. Outside their own time, only sleep that covers most of the
-            // saved recording can replace it.
+            // recording. Sleep can replace a sample outside its own time in two cases: a
+            // clock correction moved the recording, which keeps its ring start, or the
+            // sample lies between two parts of a recording that was split.
             let sleeps = matches.filter { $0.night.isCredibleSleep }
-            let covered = sleeps.reduce(Int64(0)) { $0 + saved.overlap($1.recording) }
-            let moved = touched.isEmpty && covered * 2 >= saved.end - saved.start
-            let judges = moved ? sleeps : touched
+            let covered = sleeps.reduce(Int64(0)) { $0 + saved.overlap($1.recording) } * 2 >= saved.end - saved.start
+            let corrected = sleeps.contains { $0.recording.start == saved.start }
+            let between = sleeps.contains { $0.end <= sample.startDate } && sleeps.contains { $0.start >= sample.endDate }
+            let judges = touched.isEmpty && covered && (corrected || between) ? sleeps : touched
             return !judges.isEmpty && judges.allSatisfy { match in
                 let night = match.night
                 guard night.isCredibleSleep else {
@@ -374,12 +376,15 @@ final class HealthExport: ObservableObject {
                         && sample.startDate >= match.start.addingTimeInterval(-ownTimeSlack)
                         && sample.endDate <= match.end.addingTimeInterval(ownTimeSlack)
                 }
-                if id.hasPrefix(syncPrefix + "rhr."), night.isSideSleep { return true }
-                if sample is HKQuantitySample {
-                    let allowed = id.hasPrefix(syncPrefix + "hrv.") || id.hasPrefix(syncPrefix + "rhr.")
-                        ? night.hasCredibleRecovery : night.hasCredibleVitals
+                let kept = Set(night.export_keep ?? [])
+                if id.hasPrefix(syncPrefix + "rhr.") {
+                    if night.isSideSleep || !night.hasCredibleRecovery { return !kept.contains("rhr") }
+                } else if sample is HKQuantitySample {
+                    let isHRV = id.hasPrefix(syncPrefix + "hrv.")
                     // The user vouched for this period, so what it already has stays.
-                    if !allowed { return !night.isBedtimeManual }
+                    if !(isHRV ? night.hasCredibleRecovery : night.hasCredibleVitals) {
+                        return !night.isBedtimeManual && !kept.contains(isHRV ? "hrv" : "vitals")
+                    }
                 }
                 if let stage = sample as? HKCategorySample {
                     // Wait for the replacement in-bed sample, and for complete

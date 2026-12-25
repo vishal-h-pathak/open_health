@@ -13,6 +13,17 @@ Sleep analysis with stages, heart rate during sleep, heart rate variability,
 resting heart rate (main sleep only) and blood oxygen. It never writes steps,
 active energy, distance, workouts or temperature. See `docs/SOURCE_RULE.md`.
 
+The app exports a period only if it is sure enough that you slept. Known limits:
+
+- Lying still but awake past midnight, for three hours or more, can count as sleep.
+- Sleep that falls mostly between 09:00 and 20:00, such as 06:20 to 13:20, is held: nothing is written.
+  Set the bedtime by hand, or change the daytime hours in the profile.
+- If you get up before midnight and go back to bed, the first part is held. The second part exports
+  only if it lasts three hours or more.
+- A nap exports only if the ring itself recorded sleep, or if you set its bedtime.
+- Without a pulse for at least half of the night nothing is written, even with a bedtime set by hand.
+- After a flight, a new export can hold nights from before it until you are back. It removes nothing.
+
 ## Live mode
 
 **Live** (home screen, Device section, or the ring sheet) reads the ring's state when it opens.

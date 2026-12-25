@@ -106,6 +106,9 @@ struct NightRow: Codable, Identifiable {
     var sleep_export: String? = nil
     var export_vitals: Bool? = nil
     var export_recovery: Bool? = nil
+    /// Values that must stay because only the phone's current UTC offset rules them out:
+    /// "vitals", "hrv", "rhr".
+    var export_keep: [String]? = nil
     var sleep_evidence: SleepEvidence? = nil
     /// Set when saved stages in Apple Health must not be replaced by this partial record.
     var stages_withheld: Bool? = nil

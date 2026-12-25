@@ -1,5 +1,5 @@
 use super::*;
-use sleep_evidence::{judge, Export, OffFinger, Pulse, Verdict};
+use sleep_evidence::{judge, stretch_limit_s, Export, Verdict, WearEvidence, WearLog};
 use std::collections::HashMap;
 
 fn period(start_min: i64, end_min: i64) -> Night {
@@ -7,7 +7,16 @@ fn period(start_min: i64, end_min: i64) -> Night {
         start_ds: start_min * 600,
         end_ds: end_min * 600,
         declared_ds: (end_min - start_min) * 600,
-        worn_share: 1.0,
+        wear: worn(1.0, end_min - start_min),
+        ..Default::default()
+    }
+}
+
+fn worn(share: f64, minutes: i64) -> WearEvidence {
+    WearEvidence {
+        share,
+        declared_share: share,
+        worn_three_hours: minutes >= 180 && share >= 0.5,
         ..Default::default()
     }
 }
@@ -94,84 +103,160 @@ fn main_sleep_needs_three_hours_and_enough_sleep() {
 
 #[test]
 fn a_period_without_a_pulse_is_never_sleep() {
-    let night = |worn_share: f64, temp: f64, off_finger_s: f64| Night {
-        worn_share, off_finger_s, temp: vec![temp], ..period(0, 240)
-    };
-    let judge_one = |n: Night| verdicts(vec![(n, &[])])[0];
-    assert_eq!(judge_one(night(0.9, 34.0, 0.0)).kind, "main");
+    let verdict = |wear: WearEvidence| verdicts(vec![(Night { wear, ..period(0, 240) }, &[])])[0];
+    let table = || WearEvidence { worn_three_hours: false, ..worn(0.0, 0) };
+    assert_eq!(verdict(worn(0.5, 240)).kind, "main");
     // On a table at room temperature, or the ring said it was off the finger.
-    for off in [night(0.0, 24.0, 0.0), night(0.1, 34.0, 4.0 * 3600.0)] {
-        let verdict = judge_one(off);
-        assert_eq!((verdict.kind, verdict.export), ("rest", Export::Remove));
+    for off in [
+        WearEvidence { cold: true, declared_cold: true, ..table() },
+        WearEvidence { off: true, declared_off: true, ..worn(0.1, 0) },
+    ] {
+        assert_eq!((verdict(off).kind, verdict(off).export), ("rest", Export::Remove));
+        let manual = Night { wear: off, manual_bedtime: true, ..period(0, 240) };
+        assert_eq!(verdicts(vec![(manual, &[])])[0].export, Export::Hold);
+        // Three worn hours, or a worn bedtime with the ring put away after it.
+        let part = [WearEvidence { worn_three_hours: true, ..off }, WearEvidence { declared_share: 1.0, ..off },
+                    WearEvidence { declared_cold: false, declared_off: false, ..off }];
+        assert!(part.iter().all(|&w| verdict(w).export == Export::Hold));
     }
-    // No pulse arrived, or the signs disagree: nothing new, and nothing deleted.
-    for unclear in [night(0.0, 34.0, 0.0), night(0.4, 34.0, 0.0), night(0.9, 24.0, 0.0),
-                    Night { ring_asleep_ds: 120 * 600, ..night(0.0, 34.0, 0.0) },
-                    Night { manual_bedtime: true, ..night(0.0, 34.0, 0.0) }] {
-        let verdict = judge_one(unclear);
-        assert_eq!((verdict.kind, verdict.export, verdict.vitals), ("rest", Export::Hold, false));
+    // No pulse arrived, too little of it, or the signs disagree.
+    for unclear in [table(), worn(0.49, 240), WearEvidence { cold: true, ..worn(1.0, 240) },
+                    WearEvidence { off: true, declared_off: true, ..worn(0.79, 240) }] {
+        assert_eq!((verdict(unclear).kind, verdict(unclear).export), ("rest", Export::Hold));
     }
+    // A strong pulse outweighs an off-finger state that nothing cleared.
+    assert_eq!(verdict(WearEvidence { off: true, declared_off: true, ..worn(0.8, 240) }).export, Export::Sleep);
 }
 
 #[test]
 fn pulse_counts_plausible_beats_in_five_minute_blocks() {
     let packet = |ibi: i64, amplitude: i64| json!({"ibi_ms": vec![ibi; 20], "amplitude": vec![amplitude; 20]});
-    let share = |packets: &[(i64, u8, Value)]| {
-        let mut pulse = Pulse::default();
-        for (ds, tag, body) in packets {
-            pulse.record(*ds, *tag, body);
+    let evidence = |packets: &[(f64, u8, Value)]| {
+        let mut log = WearLog::default();
+        for (unix, tag, body) in packets {
+            log.record(*unix, *tag, &body.to_string());
         }
-        pulse.share(0, 6000)
+        log.evidence((0.0, 600.0), (0.0, 300.0), &[])
     };
-    assert_eq!(share(&[(1000, 0x60, packet(1000, 100))]), 0.5);
-    assert_eq!(share(&[(1000, 0x60, packet(1000, 100)), (4000, 0x60, packet(1000, 100))]), 1.0);
-    assert_eq!(share(&[(1000, 0x60, packet(5000, 100)), (4000, 0x60, packet(1000, 0))]), 0.0);
-    assert_eq!(share(&[(1000, 0x80, json!({"ibi_ms": vec![900; 25], "hr_bpm": []}))]), 0.0);
-    assert_eq!(share(&[(1000, 0x6a, json!({"average_hr": 58.0, "sleep_state": 1}))]), 0.5);
-    assert_eq!(Pulse::default().share(5, 5), 0.0);
+    let share = |packets: &[(f64, u8, Value)]| evidence(packets).share;
+    assert_eq!(share(&[(100.0, 0x60, packet(1000, 100))]), 0.5);
+    assert_eq!(share(&[(100.0, 0x60, packet(1000, 100)), (400.0, 0x60, packet(1000, 100))]), 1.0);
+    assert_eq!(share(&[(100.0, 0x60, packet(5000, 100)), (400.0, 0x60, packet(1000, 0))]), 0.0);
+    assert_eq!(share(&[(100.0, 0x80, json!({"ibi_ms": vec![900; 25], "hr_bpm": []}))]), 0.0);
+    assert_eq!(share(&[(100.0, 0x80, json!({"hr_bpm": vec![60; 19]}))]), 0.0);
+    assert_eq!(share(&[(100.0, 0x80, json!({"hr_bpm": vec![60; 20]}))]), 0.5);
+    assert_eq!(share(&[(100.0, 0x6a, json!({"average_hr": 58.0}))]), 0.5);
+    // Averages end at the packet time. Zero means the ring had none.
+    assert_eq!(share(&[(500.0, 0x5d, json!({"interval_min": 5, "hr_bpm": [60, 61]}))]), 1.0);
+    assert_eq!(share(&[(500.0, 0x5d, json!({"interval_min": 5, "hr_bpm": [60, 0]}))]), 0.5);
+    let late = evidence(&[(400.0, 0x80, json!({"hr_bpm": vec![60; 20]}))]);
+    assert_eq!((late.share, late.declared_share), (0.5, 0.0));
 }
 
 #[test]
-fn off_finger_time_runs_until_the_next_state() {
-    let log = OffFinger::new(vec![(300.0, false), (100.0, true), (200.0, true), (900.0, true)]);
-    assert_eq!(log.seconds(0.0, 1000.0), 300.0);
-    assert_eq!(log.seconds(150.0, 250.0), 100.0);
-    assert_eq!(OffFinger::default().seconds(0.0, 1000.0), 0.0);
+fn wear_separates_the_declared_time_and_finds_three_worn_hours() {
+    let mut log = WearLog::default();
+    let hour = 3600.0;
+    for block in 0..36 {
+        log.record(2.0 * hour + block as f64 * 300.0, 0x80, &json!({"hr_bpm": vec![60; 20]}).to_string());
+    }
+    let temps = [(hour, 27.9), (6.0 * hour, 28.0), (7.0 * hour, 28.0), (8.0 * hour, 28.0)];
+    let whole = log.evidence((0.0, 17.0 * hour), (0.0, 2.0 * hour), &temps);
+    assert!(whole.worn_three_hours && whole.share < 0.2);
+    assert_eq!((whole.declared_share, whole.cold, whole.declared_cold), (0.0, false, true));
+    assert!(!log.evidence((0.0, 2.9 * hour), (0.0, hour), &[]).worn_three_hours);
+    // The pulse ends at 05:00. A later single block after a long silence does not count.
+    log.record(5.6 * hour, 0x80, &json!({"hr_bpm": vec![60; 20]}).to_string());
+    assert_eq!(log.worn_until(2.0 * hour, 9.0 * hour), 5.0 * hour);
+    assert_eq!(log.worn_until(2.0 * hour, 4.0 * hour), 4.0 * hour);
+    assert_eq!(log.worn_until(8.0 * hour, 9.0 * hour), 8.0 * hour);
+}
+
+#[test]
+fn off_finger_states_run_until_the_next_event_or_expire() {
+    let hour = 3600.0;
+    let off = |events: &[(f64, u8, i64)], start: f64, end: f64| {
+        let mut log = WearLog::default();
+        for &(at, tag, state) in events {
+            log.record(at, tag, &json!({ "state": state }).to_string());
+        }
+        log.sort();
+        log.evidence((start, end), (start, end), &[]).off_s
+    };
+    assert_eq!(off(&[(300.0, 0x45, 3), (100.0, 0x45, 1)], 0.0, 1000.0), 200.0);
+    assert_eq!(off(&[(300.0, 0x53, 3), (100.0, 0x45, 2)], 150.0, 1000.0), 150.0);
+    for worn_state in 3..=6 {
+        assert_eq!(off(&[(0.0, 0x45, worn_state)], 0.0, 1000.0), 0.0);
+    }
+    assert_eq!(off(&[(0.0, 0x45, 2), (400.0, 0x41, 0)], 0.0, 1000.0), 400.0);
+    assert_eq!(off(&[(0.0, 0x45, 1)], 10.0 * hour, 20.0 * hour), 2.0 * hour);
+}
+
+#[test]
+fn a_bedtime_stretches_to_the_morning_only_if_it_is_short_and_starts_at_night() {
+    let hours = |from: f64, to: f64| {
+        let limit = stretch_limit_s(from * 3600.0, to * 3600.0, (5.0, 22.0));
+        (limit / 36.0).round() / 100.0
+    };
+    assert_eq!(hours(22.0, 22.5), 8.5);
+    assert_eq!(hours(25.0, 27.9), 3.1);
+    assert_eq!(hours(21.9, 22.4), 3.0);
+    assert_eq!(hours(30.9, 31.0), 3.0);
+    assert_eq!(hours(14.0, 14.3), 3.0);
+    // Three hours or more hold the night already, and end with it.
+    assert_eq!(hours(23.0, 31.0), 0.0);
+    assert_eq!(hours(23.0, 29.0), 2.0);
+    assert_eq!(hours(23.0, 26.0), 3.0);
+    assert_eq!(hours(23.0, 33.0), 0.0);
 }
 
 #[test]
 fn a_split_night_is_judged_as_one_sleep() {
     let asleep: &[(i64, usize)] = &[(4, 20), (2, 150)];
     // 2 h 50, up for 70 minutes, 2 h 50.
-    let halves = verdicts(vec![(period(60, 230), asleep), (period(300, 470), asleep)]);
+    let halves = verdicts(vec![(period(10, 180), asleep), (period(250, 420), asleep)]);
     assert!(halves.iter().all(|v| v.recovery == (v.kind == "main")));
     assert!(halves.iter().all(|v| v.export == Export::Sleep && v.vitals));
     assert_eq!(halves.iter().filter(|v| v.kind == "main").count(), 1);
-    // 2 h and 5 h, across midnight.
-    let uneven = verdicts(vec![(period(-150, -30), &[(2, 120)]), (period(60, 360), &[(2, 300)])]);
-    assert_eq!(uneven.iter().map(|v| (v.kind, v.export)).collect::<Vec<_>>(), [("other", Export::Sleep), ("main", Export::Sleep)]);
-    // Three hours apart: two sleeps. The short one is only uncertain.
-    let apart = verdicts(vec![(period(0, 120), &[(2, 120)]), (period(300, 540), &[(2, 240)])]);
-    assert_eq!(apart.iter().map(|v| v.export).collect::<Vec<_>>(), [Export::Hold, Export::Sleep]);
-    // A restless evening on the sofa is not carried by the night behind it.
-    let sofa = verdicts(vec![(period(-90, -30), &[(4, 40), (2, 20)]), (period(0, 420), &[(2, 420)])]);
-    assert_eq!(sofa.iter().map(|v| v.export).collect::<Vec<_>>(), [Export::Hold, Export::Sleep]);
+    // Two hours apart is one sleep. A little more is two, and each is too short.
+    for (gap, export) in [(120, Export::Sleep), (121, Export::Hold)] {
+        let parts = verdicts(vec![(period(10, 130), &[(2, 120)]), (period(130 + gap, 250 + gap), &[(2, 120)])]);
+        assert!(parts.iter().all(|v| v.export == export), "{gap}");
+    }
     // The unworn half brings nothing.
-    let mut table = period(300, 470);
-    table.worn_share = 0.0;
-    let half = verdicts(vec![(period(60, 230), asleep), (table, asleep)]);
+    let table = Night { wear: worn(0.0, 170), ..period(250, 420) };
+    let half = verdicts(vec![(period(10, 180), asleep), (table, asleep)]);
     assert!(half.iter().all(|v| v.export == Export::Hold && v.kind != "main"));
 }
 
 #[test]
+fn an_evening_does_not_ride_on_the_night_behind_it() {
+    let exports = |evening: Night| -> Vec<Export> {
+        let asleep = [(2, ((evening.end_ds - evening.start_ds) / 600) as usize)];
+        let periods: Vec<(Night, &[(i64, usize)])> = vec![(evening, &asleep), (period(45, 420), &[(2, 375)])];
+        verdicts(periods).iter().map(|v| v.export).collect()
+    };
+    // 20:00 to 23:45 and 21:00 to 23:00, all read as light sleep, then a real night.
+    assert_eq!(exports(period(-240, -15)), [Export::Hold, Export::Sleep]);
+    assert_eq!(exports(period(-180, -60)), [Export::Hold, Export::Sleep]);
+    // A first part that the ring recorded, or that lasts until midnight, belongs to it.
+    let ring = Night { ring_asleep_ds: 60 * 600, ..period(-180, -60) };
+    assert_eq!(exports(ring), [Export::Sleep, Export::Sleep]);
+    assert_eq!(exports(period(-120, 0)), [Export::Sleep, Export::Sleep]);
+    // It lends no length to a short part after midnight.
+    let short = verdicts(vec![(period(-180, -10), &[(2, 170)]), (period(20, 80), &[(2, 60)])]);
+    assert!(short.iter().all(|v| v.export == Export::Hold));
+}
+
+#[test]
 fn a_bedtime_closed_early_needs_a_strong_pulse_and_sleep() {
-    let early = |worn_share, start| Night { declared_ds: 60 * 600, worn_share, ..period(start, start + 420) };
+    let early = |share, start| Night { declared_ds: 60 * 600, wear: worn(share, 420), ..period(start, start + 420) };
     let asleep: &[(i64, usize)] = &[(4, 60), (2, 360)];
     let export = |n: Night, s| verdicts(vec![(n, s)])[0].export;
-    assert_eq!(export(early(0.95, 0), asleep), Export::Sleep);
-    assert_eq!(export(early(0.6, 0), asleep), Export::Hold);
+    assert_eq!(export(early(0.8, 0), asleep), Export::Sleep);
+    assert_eq!(export(early(0.79, 0), asleep), Export::Hold);
     assert_eq!(export(early(0.95, 0), &[]), Export::Hold);
-    assert_eq!(export(early(0.95, 0), &[(4, 240), (2, 180)]), Export::Hold);
+    assert_eq!(export(early(0.95, 0), &[(4, 211), (2, 209)]), Export::Hold);
     assert_eq!(export(early(0.95, 720), asleep), Export::Hold);
 }
 
@@ -182,15 +267,24 @@ fn daytime_sleep_needs_the_rings_own_record() {
     // Still and awake from 13:00 to 16:30, partly read as light sleep by the model.
     let desk = one(period(780, 990), asleep);
     assert_eq!((desk.kind, desk.export, desk.vitals, desk.recovery), ("nap", Export::Hold, false, false));
-    // An evening that ends before midnight is no night either.
-    assert_eq!(one(period(1210, 1420), asleep).export, Export::Hold);
+    // An evening that runs past midnight needs an hour of the night.
+    assert_eq!(one(period(-300, 59), &[(2, 359)]).export, Export::Hold);
+    assert_eq!(one(period(-300, 60), &[(2, 360)]).export, Export::Sleep);
+    // Late sleepers are held too, once most of it lies after 09:00.
+    assert_eq!(one(period(330, 800), &[(2, 470)]).export, Export::Hold);
+    assert_eq!(one(period(330, 740), &[(2, 410)]).export, Export::Sleep);
     let ring = |minutes: i64, n: Night| Night { ring_asleep_ds: minutes * 600, ..n };
-    let slept = one(ring(170, period(780, 990)), asleep);
+    let slept = one(ring(90, period(780, 990)), asleep);
     assert_eq!((slept.kind, slept.export, slept.recovery), ("main", Export::Sleep, true));
-    // A short nap: the ring's record, whatever model staged it last, or nothing.
-    let nap = one(ring(25, period(780, 810)), &[(4, 30)]);
+    // A few minutes that the ring called sleep do not cover the rest.
+    let dozed = one(ring(89, period(780, 990)), asleep);
+    assert_eq!((dozed.kind, dozed.export, dozed.vitals), ("nap", Export::Hold, false));
+    // A nap: half of it and at least 15 minutes, whatever model staged it last.
+    let nap = one(ring(15, period(780, 800)), &[(4, 20)]);
     assert_eq!((nap.kind, nap.export, nap.vitals), ("nap", Export::Sleep, false));
-    assert_eq!(one(period(780, 810), &[(2, 30)]).export, Export::Remove);
+    assert_eq!(one(ring(14, period(780, 800)), &[(2, 20)]).export, Export::Hold);
+    assert_eq!(one(ring(29, period(780, 840)), &[(2, 60)]).export, Export::Hold);
+    assert_eq!(one(period(780, 810), &[(2, 30)]).export, Export::Hold);
 }
 
 #[test]
@@ -200,6 +294,55 @@ fn a_bedtime_set_by_the_user_counts() {
     assert_eq!((short.kind, short.export, short.vitals), ("other", Export::Sleep, false));
     let day = verdicts(vec![(manual(period(720, 960)), &[(2, 240)])])[0];
     assert_eq!((day.kind, day.export, day.vitals, day.recovery), ("main", Export::Sleep, true, false));
+}
+
+#[test]
+fn only_a_short_period_without_any_sleep_is_removed_as_awake() {
+    let one = |n: Night, s| verdicts(vec![(n, s)])[0].export;
+    assert_eq!(one(period(840, 878), &[(4, 27), (0, 11)]), Export::Remove);
+    assert_eq!(one(period(840, 878), &[(4, 27), (2, 11)]), Export::Hold);
+    assert_eq!(one(period(840, 878), &[(4, 19), (0, 19)]), Export::Hold);
+    assert_eq!(one(Night { ring_asleep_ds: 600, ..period(840, 878) }, &[(4, 38)]), Export::Hold);
+    assert_eq!(one(period(0, 180), &[(4, 180)]), Export::Hold);
+    assert_eq!(one(period(0, 14), &[(4, 14)]), Export::Hold);
+}
+
+#[test]
+fn the_utc_offset_never_causes_a_removal() {
+    let asleep: &[(i64, usize)] = &[(4, 20), (2, 150)];
+    let at = |tz: f64| {
+        let nights = [period(10, 180), period(250, 420), period(1440, 1860),
+                      Night { ring_asleep_ds: 100 * 600, ..period(2880, 3240) }];
+        let hyps = HashMap::from([
+            ((nights[0].start_ds, 0), stages(&[(4, 40), (2, 300)])),
+            ((nights[1].start_ds, 0), stages(&[(4, 40), (2, 300)])),
+            ((nights[2].start_ds, 0), stages(&[(4, 40), (2, 800)])),
+        ]);
+        judge(&nights, &hyps, unix, tz, (5.0, 22.0))
+    };
+    let home = at(0.0);
+    assert!(home.iter().all(|v| v.export == Export::Sleep));
+    for half_hour in -24..=28 {
+        for (away, home) in at(half_hour as f64 / 2.0).iter().zip(&home) {
+            assert_ne!(away.export, Export::Remove);
+            assert!(!home.vitals || away.keep.vitals);
+            assert!(!home.recovery || away.keep.hrv);
+            assert!(home.kind != "main" || away.keep.resting);
+        }
+    }
+    assert!(at(9.0).iter().any(|v| v.export == Export::Hold));
+    // A nap never had these values anywhere.
+    let nap = verdicts(vec![(Night { ring_asleep_ds: 25 * 600, ..period(780, 810) }, asleep)])[0];
+    assert!(nap.keep.labels().is_empty());
+}
+
+#[test]
+fn a_night_waits_for_stages_that_are_still_to_come() {
+    let pending = || Night { staging_issue: Some("pending"), ..period(0, 420) };
+    assert_eq!(verdicts(vec![(pending(), &[])])[0].export, Export::Hold);
+    assert_eq!(verdicts(vec![(Night { staging_issue: None, ..pending() }, &[])])[0].export, Export::Sleep);
+    let ring = Night { ring_asleep_ds: 300 * 600, ..pending() };
+    assert_eq!(verdicts(vec![(ring, &[])])[0].export, Export::Sleep);
 }
 
 #[test]
@@ -219,39 +362,58 @@ fn declared_time_leaves_out_breaks_overlaps_and_other_boots() {
     assert_eq!(declared_time_ds(&bed(0, 95, 0), &parts, unix), 45 * 600);
 }
 
-/// Invented sensor packets for one declared bedtime, at ring time 0 = `unix_time`.
-/// The sleep streams run through `streaming`, which can go on past the declaration.
-fn recording(
-    name: &str,
-    unix_time: i64,
-    bedtime: std::ops::Range<i64>,
-    streaming: &[std::ops::RangeInclusive<i64>],
-    beats: bool,
+/// Sleep sensor packets for a stretch of ring time, with a pulse or without.
+struct Stream {
+    ds: std::ops::RangeInclusive<i64>,
+    pulse: bool,
     temp: f64,
-) -> (PathBuf, Value) {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("open-health-{name}-{nonce}"));
+}
+
+fn stream(ds: std::ops::RangeInclusive<i64>, pulse: bool, temp: f64) -> Stream {
+    Stream { ds, pulse, temp }
+}
+
+const HOUR: i64 = 36_000;
+/// 2024-03-01 00:00 UTC
+const MIDNIGHT: i64 = 1_709_251_200;
+
+/// A summary from invented packets. Ring time 0 is `hour` on 1 March 2024 UTC.
+fn recording(
+    hour: i64,
+    bedtimes: &[std::ops::Range<i64>],
+    streams: &[Stream],
+    states: &[(i64, i64)],
+) -> Value {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("open-health-recording-{}-{id}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let db = dir.join("oura.db");
     drop(Store::open(&db).unwrap());
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch("BEGIN").unwrap();
+    let start = MIDNIGHT + hour * 3600;
     let insert = |tag: u8, ds: i64, body: Value| {
         conn.execute(
             "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
              VALUES ('S1', ?1, 'sample', ?2, X'01', ?3, ?4)",
-            rusqlite::params![tag, ds, body.to_string(), unix_time + 40_000],
+            rusqlite::params![tag, ds, body.to_string(), start + 90_000],
         ).unwrap();
     };
-    insert(0x42, 0, json!({"unix_time": unix_time}));
-    insert(0x76, bedtime.end, json!({"bedtime_start_ds": bedtime.start, "bedtime_end_ds": bedtime.end}));
-    for range in streaming {
-        for ds in range.clone().step_by(300) {
+    insert(0x42, 0, json!({"unix_time": start}));
+    for bed in bedtimes {
+        insert(0x76, bed.end, json!({"bedtime_start_ds": bed.start, "bedtime_end_ds": bed.end}));
+    }
+    for &(ds, state) in states {
+        insert(0x45, ds, json!({ "state": state }));
+    }
+    for part in streams {
+        for ds in part.ds.clone().step_by(300) {
             let wobble = (ds / 300 % 7) as f64 / 100.0;
             insert(0x72, ds, json!({"acm_mad": [0.04 + wobble, 0.06 + wobble, 0.03, 0.006, 0.008, 0.002]}));
-            insert(0x75, ds, json!({"temps_c": [temp + wobble]}));
+            insert(0x75, ds, json!({"temps_c": [part.temp + wobble]}));
         }
-        for ds in range.clone().step_by(50).filter(|_| beats) {
+        for ds in part.ds.clone().step_by(50).filter(|_| part.pulse) {
             let shift = ds / 50 % 5 * 12;
             insert(0x60, ds, json!({
                 "ibi_ms": [780 + shift, 800, 820 - shift, 790, 810 + shift, 800],
@@ -260,57 +422,110 @@ fn recording(
         }
     }
     conn.execute_batch("COMMIT").unwrap();
-    (dir, build_summary_with_sleep(&db, 0).unwrap())
+    drop(conn);
+    let summary = build_summary_with_sleep(&db, 0).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    summary
+}
+
+/// (start, end, kind, export) of each period, oldest first.
+fn outcome(summary: &Value) -> Vec<(String, String, String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let nights = summary["nights"].as_array().unwrap().iter().rev();
+    nights.map(|n| (text(&n["start"]), text(&n["end"]), text(&n["sleep_kind"]), text(&n["sleep_export"]))).collect()
+}
+
+fn row(start: &str, end: &str, kind: &str, export: &str) -> (String, String, String, String) {
+    (start.into(), end.into(), kind.into(), export.into())
 }
 
 /// The shape of an awake afternoon at a desk: the ring declares a 20-minute bedtime,
 /// its sleep streams run on past it with a silence, and it never writes sleep stages.
 #[test]
 fn an_awake_afternoon_at_a_desk_is_never_main_sleep() {
-    // 2024-03-01 13:00 UTC
-    let (dir, summary) = recording(
-        "desk", 1_709_298_000, 12_000..24_000, &[13_800..=24_300, 28_800..=34_800], true, 34.0,
-    );
+    let streams = [stream(13_800..=24_300, true, 34.0), stream(28_800..=34_800, true, 34.0)];
+    let summary = recording(13, &[12_000..24_000], &streams, &[]);
     let night = &summary["nights"][0];
     // The bug's setup: over 15 minutes, stretched past the declaration, with gaps.
     assert_eq!(night["raw_end_ds"], 24_000);
-    assert_eq!(night["end_ds"], 34_800);
+    assert!(night["end_ds"].as_i64().unwrap() >= 34_500);
     assert_eq!(night["staging_source"], "xgb");
     let codes = night["stages_full"].as_array().unwrap();
     assert!(codes.iter().any(|c| c == 0));
     // The model reads this quiet hour partly as light sleep. It is still not main sleep.
     assert_eq!(night["sleep_kind"], "nap");
-    assert_eq!(night["sleep_export"], "remove");
+    assert_eq!(night["sleep_export"], "hold");
     let evidence = &night["sleep_evidence"];
     assert_eq!(evidence["declared_ds"], 12_000);
-    assert_eq!(evidence["reason"], "short_daytime_estimate");
     assert!(evidence["worn_pct"].as_f64().unwrap() > 50.0);
     assert!(night["sleep_score"].is_null());
     assert_eq!(summary["readiness"], json!([]));
     assert_eq!(summary["sleep_debt"]["valid_days"], 0);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn a_ring_on_the_table_overnight_is_not_sleep() {
-    // Four hours from 00:00 UTC without a heartbeat, warm or at room temperature.
-    for (temp, export) in [(24.0, "remove"), (34.0, "hold")] {
-        let (dir, summary) = recording("table", 1_709_251_200, 0..144_000, &[0..=144_000], false, temp);
-        let night = &summary["nights"][0];
-        assert_eq!((&night["sleep_kind"], &night["sleep_export"]), (&json!("rest"), &json!(export)));
-        assert_eq!(night["sleep_evidence"]["worn_pct"], 0.0);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+    // Four hours from midnight without a heartbeat. Only cold skin or the ring's own
+    // off-finger state proves that nobody wore it.
+    let table = |temp: f64, states: &[(i64, i64)]| {
+        let summary = recording(0, &[0..4 * HOUR], &[stream(0..=4 * HOUR, false, temp)], states);
+        assert_eq!(summary["nights"][0]["sleep_evidence"]["worn_pct"], 0.0);
+        outcome(&summary).remove(0)
+    };
+    assert_eq!(table(24.0, &[]).3, "remove");
+    assert_eq!(table(34.0, &[]).3, "hold");
+    assert_eq!(table(34.0, &[(0, 1)]).3, "remove");
+    assert_eq!(table(34.0, &[(0, 2)]).3, "remove");
+    assert_eq!(table(34.0, &[(0, 2), (600, 3)]).3, "hold");
+}
+
+#[test]
+fn skin_temperature_and_a_stale_state_do_not_block_a_good_night() {
+    let night = |temp: f64, states: &[(i64, i64)]| {
+        outcome(&recording(0, &[0..7 * HOUR], &[stream(0..=7 * HOUR, true, temp)], states)).remove(0)
+    };
+    // Cool hands are fine. A pulse on something at room temperature is not believed.
+    assert_eq!(night(28.0, &[]), row("00:00", "07:00", "main", "sleep"));
+    assert_eq!(night(27.9 - 0.06, &[]).3, "hold");
+    // The ring left the charger and never said that it went on the finger.
+    assert_eq!(night(34.0, &[(0, 2)]).3, "sleep");
+    assert_eq!(night(34.0, &[(0, 1)]).3, "sleep");
 }
 
 #[test]
 fn a_bedtime_closed_after_an_hour_keeps_the_whole_night() {
-    let (dir, summary) = recording("early", 1_709_251_200, 0..36_000, &[0..=252_000], true, 34.0);
-    let night = &summary["nights"][0];
-    assert_eq!(night["end_ds"], 252_000);
-    assert_eq!(night["sleep_evidence"]["declared_ds"], 36_000);
-    assert_eq!((&night["sleep_kind"], &night["sleep_export"]), (&json!("main"), &json!("sleep")));
-    std::fs::remove_dir_all(&dir).unwrap();
+    let summary = recording(0, &[0..HOUR], &[stream(0..=9 * HOUR, true, 34.0)], &[]);
+    // The signals go on until 09:00, but the night ends at 07:00.
+    assert_eq!(outcome(&summary), [row("00:00", "07:00", "main", "sleep")]);
+    assert_eq!(summary["nights"][0]["sleep_evidence"]["declared_ds"], HOUR);
+}
+
+#[test]
+fn a_finished_night_does_not_run_on_into_the_day() {
+    let night = 0..8 * HOUR;
+    // From 23:00. The ring then lies on a table at 21 degrees until 16:00.
+    let table = [stream(0..=8 * HOUR, true, 34.0), stream(8 * HOUR + 300..=17 * HOUR, false, 21.0)];
+    assert_eq!(outcome(&recording(-1, &[night.clone()], &table, &[])), [row("23:00", "07:00", "main", "sleep")]);
+    // Or stays on, at a desk.
+    let desk = [stream(0..=17 * HOUR, true, 34.0)];
+    assert_eq!(outcome(&recording(-1, &[night], &desk, &[])), [row("23:00", "07:00", "main", "sleep")]);
+    // The pulse also ends the night sooner than the packets do.
+    let early = [stream(0..=5 * HOUR, true, 34.0), stream(5 * HOUR + 300..=8 * HOUR, false, 30.0)];
+    let summary = recording(0, &[0..HOUR], &early, &[]);
+    assert_eq!(outcome(&summary)[0].1, "05:00");
+}
+
+#[test]
+fn a_still_moment_by_day_does_not_become_the_night() {
+    // Still for 20 minutes at 14:00, packets until 23:05, and a real night from 23:30.
+    let bed = 9 * HOUR + HOUR / 2;
+    let streams = [stream(0..=9 * HOUR + 3000, true, 34.0), stream(bed..=17 * HOUR, true, 34.0)];
+    let summary = recording(-10, &[0..12_000, bed..17 * HOUR], &streams, &[]);
+    assert_eq!(outcome(&summary), [row("14:00", "17:20", "nap", "hold"), row("23:30", "07:00", "main", "sleep")]);
+    // Still at 18:00 with packets all night, and no other bedtime.
+    let summary = recording(-6, &[0..12_000], &[stream(0..=13 * HOUR, true, 34.0)], &[]);
+    let periods = outcome(&summary);
+    assert_eq!((periods.len(), &periods[0].0[..], &periods[0].1[..], &periods[0].3[..]), (1, "18:00", "21:20", "hold"));
 }
 
 #[test]
