@@ -341,8 +341,8 @@ lives in **three places that must stay in sync**:
 The ring can close a raw `bedtime_period` during a brief awakening even though sleep
 continues. `oura-summary::normalize_bed_periods` repairs the model boundary in two stages:
 
-- explicit sleep-only ACM, temperature, and SpO₂ packets can extend a raw end by up to
-  three hours;
+- explicit sleep-only ACM, temperature, and SpO₂ packets carry a raw end on for as long as
+  they keep coming, with no silence over 30 minutes and up to nine hours;
 - when a long sleep already has at least 30 minutes of that explicit premature-end
   evidence, continuous accepted HR/IBI bursts may carry the candidate window farther.
 
