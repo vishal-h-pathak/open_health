@@ -14,13 +14,20 @@ All windows are half-open: the start is inside and the end is not. One exception
 
 | Type | Samples |
 | --- | --- |
-| Sleep analysis | In bed, Core, Deep, REM, Awake. Naps included. |
-| Heart rate | Sleep periods only, at the ring's recorded times, about one per 5 minutes. A night without timed readings has none. |
-| HRV (RMSSD, iOS 27 or later) | One per sleep period, naps included, at its end. |
+| Sleep analysis | In bed, Core, Deep, REM, Awake. A period under 3 hours only if the ring recorded its stages. |
+| Heart rate | Sleep periods of 3 hours or more only, at the ring's recorded times, about one per 5 minutes. A night without timed readings has none. |
+| HRV (RMSSD, iOS 27 or later) | One per sleep period of 3 hours or more, at its end. |
 | Resting heart rate | Main sleep only, at its end. |
-| Oxygen saturation | Direct ring readings. |
+| Oxygen saturation | Direct ring readings, in sleep periods of 3 hours or more. |
 
 A ring sleep period is one Oura Seam `inBed` sample. Rest periods produce nothing.
+
+The ring reports a bedtime after any still spell, and stages estimated on the iPhone can read a quiet desk as light sleep. So a period counts as sleep only in these cases:
+
+- **3 hours or more:** the ring declared at least 3 hours of bedtime, or recorded at least 90 minutes of sleep stages itself. If most of the period has stages, they must also show at least 90 minutes of sleep.
+- **Under 3 hours:** the ring itself recorded at least 15 minutes of sleep stages.
+
+If a saved period stops meeting the rule, the next export with the app open removes its samples.
 The ring writes no temperature, because HealthKit does not let apps write `appleSleepingWristTemperature`.
 
 ## How to detect a ring sample

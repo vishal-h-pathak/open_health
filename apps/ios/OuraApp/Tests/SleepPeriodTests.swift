@@ -28,6 +28,18 @@ final class SleepPeriodTests: XCTestCase {
         XCTAssertNil(Summary(nights: [main, nap, rest]).stagedSleepDebt())
     }
 
+    func testRejectedMainSleepIsShownAsRest() {
+        // A summary saved before the rule changed.
+        var row = period("main", "14:03", 38.0 / 60)
+        row.staging_source = "xgb"
+        row.hrv_ms = 48
+        let summary = Summary(nights: [row])
+        XCTAssertNil(summary.night(forDay: day))
+        XCTAssertEqual(summary.additionalSleepPeriods(forDay: day).map(\.isRest), [true])
+        XCTAssertTrue(summary.nightlySeries(\.hrv_ms).isEmpty)
+        XCTAssertNil(summary.stagedSleepDebt())
+    }
+
     func testRestOnlyDayRemainsVisibleWithoutMainSleep() {
         let summary = Summary(nights: [period("rest", "14:00", 0.1)])
         XCTAssertNil(summary.night(forDay: day))

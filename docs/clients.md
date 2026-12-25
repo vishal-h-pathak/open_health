@@ -144,6 +144,10 @@ The iPhone app writes only sleep stages, heart rate during sleep, HRV, resting h
 blood oxygen. It does not write workouts, steps, calories or distance. Android keeps its
 earlier export. See [the source rule](SOURCE_RULE.md).
 
+A period under 3 hours is never the main sleep (`sleep_kinds` in `oura-summary`), and the iPhone app
+exports only periods that meet the rule in that document (`NightRow.isCredibleSleep`). The web and
+Android apps do not read `sleep_kind` yet. They still show the longest period of a day as its sleep.
+
 ### Ring battery, pairing and reset in this iPhone fork
 
 These are iPhone only.
