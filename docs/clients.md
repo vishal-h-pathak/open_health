@@ -152,6 +152,8 @@ These are iPhone only.
 - Pairing with a prepared key from `Documents/ring.key`, and recovery from a pairing that did not finish.
 - The in-app factory reset was removed. The iPhone app has no code that sends the reset command.
 - The narrowed Apple Health export described above. Android keeps its earlier export.
+- The Live screen: streamed heart rate and motion, the ring's feature modes, and the newest recorded values.
+  The core code is shared (`crates/oura-core/src/live.rs`), but the Android bindings are not regenerated.
 
 ### Sleep and readiness in this iPhone fork
 

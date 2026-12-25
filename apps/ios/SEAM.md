@@ -13,6 +13,19 @@ Sleep analysis with stages, heart rate during sleep, heart rate variability,
 resting heart rate (main sleep only) and blood oxygen. It never writes steps,
 active energy, distance, workouts or temperature. See `docs/SOURCE_RULE.md`.
 
+## Live mode
+
+**Live** (home screen, Device section, or the ring sheet) reads the ring's state when it opens.
+**Start live** streams heart rate and motion for 5 minutes. It writes nothing to Apple Health.
+
+Before it changes the ring's heart-rate setting, the app saves the old one. Stopping puts it back
+and reads it from the ring to confirm. If the link is lost first, the app reconnects once, and
+otherwise the next sync restores it. `crates/oura-core/src/live.rs` lists every command sent.
+
+`battery_log.csv` gets a `live_start` and a `live_stop` row. Leave the time between them out of
+discharge analysis. On `live_stop`, `sync_ok` means the ring confirmed its old setting. A
+`live_start` without a `live_stop` means the app was killed.
+
 ## One-time setup on the Mac
 
 - Xcode, signed in under Settings > Apple Accounts with the Apple ID that owns the Personal Team.
